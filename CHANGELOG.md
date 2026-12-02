@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-12-02 · 🛡️ Security
+
+Adds faa_search_cancellations to trace an airframe across N-numbers by serial, model code, export country, or cancel date. Redaction now withholds models that name a registrant and trusts stored classification only when this release wrote it. N-number inputs accept a hyphen after the N.
+
 ## [0.2.1](changelog/0.2.x/0.2.1.md) — 2026-11-15 · 🛡️ Security
 
 Builder names that match a current or former registrant are withheld under redaction even when reordered or abbreviated. Adds Mode S decoding for unmatched addresses, interchangeable hyphenated and joined designators, and engine, airworthiness class and manufacture-year filters.
