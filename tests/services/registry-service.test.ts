@@ -683,11 +683,19 @@ describe('RegistryService — empty-but-ready mirror (issue #7)', () => {
   });
 });
 
-const { CANCEL_DATE_PATTERN, normalizeCancelDate } = await import(
-  '@/services/registry/registry-search.js'
-);
+const { normalizeCancelDate } = await import('@/services/registry/registry-search.js');
 
-/** Gregorian calendar validity, computed arithmetically and independent of the pattern. */
+/** The normalized bound, `blank` when unset, or `invalid_date`; any other failure rethrows. */
+function cancelDateOutcome(input: string): string {
+  try {
+    return normalizeCancelDate(input, 'cancelDateFrom') ?? 'blank';
+  } catch (error) {
+    if (error instanceof McpError && error.data?.reason === 'invalid_date') return 'invalid_date';
+    throw error;
+  }
+}
+
+/** Gregorian calendar validity, computed arithmetically and independent of the grammar. */
 function isCalendarDate(year: number, month: number, day: number): boolean {
   const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
   const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
@@ -822,8 +830,8 @@ describe('cancel-date grammar', () => {
     const mismatches: string[] = [];
     const check = (year: number, month: number, day: number) => {
       const date = isoDate(year, month, day);
-      if (CANCEL_DATE_PATTERN.test(date) !== isCalendarDate(year, month, day))
-        mismatches.push(date);
+      const expected = isCalendarDate(year, month, day) ? date : 'invalid_date';
+      if (cancelDateOutcome(date) !== expected) mismatches.push(date);
     };
     for (let year = 0; year <= 9999; year++) {
       for (const day of [28, 29, 30]) check(year, 2, day);
@@ -836,22 +844,27 @@ describe('cancel-date grammar', () => {
     expect(mismatches).toEqual([]);
   });
 
-  it('admits a blank or padded value and normalizes it the way the search does', () => {
-    for (const [input, normalized] of [
-      ['', undefined],
-      ['   ', undefined],
+  it('treats a blank value as unset and trims a padded date', () => {
+    for (const [input, outcome] of [
+      ['', 'blank'],
+      ['   ', 'blank'],
+      ['  \r\n  \r\n', 'blank'],
       [' \t2024-02-29\n', '2024-02-29'],
+      ['2024-02-29  \r\n  \r\n', '2024-02-29'],
       ['2019-07-04', '2019-07-04'],
     ] as const) {
-      expect(CANCEL_DATE_PATTERN.test(input), JSON.stringify(input)).toBe(true);
-      expect(normalizeCancelDate(input, 'cancelDateFrom')).toBe(normalized);
+      expect(cancelDateOutcome(input), JSON.stringify(input)).toBe(outcome);
     }
     expect(normalizeCancelDate(undefined, 'cancelDateTo')).toBeUndefined();
-    for (const input of ['2024-02-29 x', '2024-02-292', 'x2024-02-29', '2024 -02-29']) {
-      expect(CANCEL_DATE_PATTERN.test(input), input).toBe(false);
-      expect(() => normalizeCancelDate(input, 'cancelDateTo')).toThrow(
-        expect.objectContaining({ data: { reason: 'invalid_date' } }),
-      );
+    for (const input of [
+      '2024-02-29 x',
+      '2024-02-292',
+      'x2024-02-29',
+      '2024 -02-29',
+      '2024-01-012024-01-01',
+      `${' '.repeat(64)}x`,
+    ]) {
+      expect(cancelDateOutcome(input), JSON.stringify(input)).toBe('invalid_date');
     }
   });
 });

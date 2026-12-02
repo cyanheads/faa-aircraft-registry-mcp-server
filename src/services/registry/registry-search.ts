@@ -301,35 +301,33 @@ const CANCELLATION_ORDER = 'd.cancel_date DESC, d.n_number, d.rowid';
  */
 const PREFIX_END = '\u{10FFFF}';
 
-/** One Gregorian calendar date as YYYY-MM-DD, leap days included. */
-const CALENDAR_DATE =
-  '(?:[0-9]{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|1[0-9]|2[0-8]))|(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)-02-29)';
-
 /**
- * A cancel-date filter value: blank or whitespace (unset), or one calendar date
- * as YYYY-MM-DD with optional surrounding whitespace. Impossible dates such as
- * 2023-02-29 never match. The search accepts exactly what this matches; the tool
- * schema advertises only the date format, so a bad date fails here as the typed
- * `invalid_date`. Linear in the input length.
+ * One Gregorian calendar date as YYYY-MM-DD, leap days included, so impossible
+ * dates such as 2023-02-29 never match. Fixed width: a match attempt reads at most
+ * eleven characters, so a long input cannot make it backtrack.
  */
-export const CANCEL_DATE_PATTERN = new RegExp(String.raw`^\s*(?:${CALENDAR_DATE}\s*)?$`);
+const CALENDAR_DATE =
+  /^(?:[0-9]{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|1[0-9]|2[0-8]))|(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)-02-29)$/;
 
 /**
- * Normalize a cancel-date filter to YYYY-MM-DD, or `undefined` when blank.
- * Throws `invalid_date` for anything {@link CANCEL_DATE_PATTERN} does not match.
+ * Normalize a cancel-date filter to YYYY-MM-DD, or `undefined` when blank or
+ * whitespace. The value is trimmed, then must be one {@link CALENDAR_DATE}. The
+ * tool schema advertises only the date format, so a bad date fails here as the
+ * typed `invalid_date`.
  */
 export function normalizeCancelDate(
   input: string | undefined,
   field: 'cancelDateFrom' | 'cancelDateTo',
 ): string | undefined {
-  if (input === undefined) return;
-  if (!CANCEL_DATE_PATTERN.test(input)) {
+  const value = input?.trim();
+  if (!value) return;
+  if (!CALENDAR_DATE.test(value)) {
     throw validationError(
       `Invalid ${field}. Expected a calendar date as YYYY-MM-DD, such as 2019-07-04.`,
       { reason: 'invalid_date' },
     );
   }
-  return input.trim() || undefined;
+  return value;
 }
 
 /** Normalized cancellation filters as AND-combined conditions over `dereg AS d`. */

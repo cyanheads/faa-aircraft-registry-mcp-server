@@ -1,6 +1,6 @@
 # faa-aircraft-registry-mcp-server - Directory Structure
 
-Generated on: 2026-12-02 13:56:23
+Generated on: 2026-12-02 14:07:30
 
 ```text
 faa-aircraft-registry-mcp-server/
@@ -202,7 +202,6 @@ faa-aircraft-registry-mcp-server/
 │   │   ├── mirror-cli.test.ts
 │   │   └── mirror-context.test.ts
 │   ├── services/
-│   │   ├── cancel-date-timing.test.ts
 │   │   ├── csv.test.ts
 │   │   ├── decode.test.ts
 │   │   ├── ingest.test.ts
