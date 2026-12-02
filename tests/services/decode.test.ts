@@ -4,10 +4,40 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  AIRCRAFT_TYPE_CODE_LIST,
   decodeApprovedOperations,
   decodeStatusCode,
+  decodeTypeAircraft,
   decodeWeightClass,
 } from '@/services/registry/decode.js';
+
+describe('aircraft type code list', () => {
+  /** FAA ardata.pdf (rev. 2025-05-08), MASTER/ACFTREF "Type Aircraft", in code order. */
+  const faaTypes = [
+    ['1', 'Glider'],
+    ['2', 'Balloon'],
+    ['3', 'Blimp/Dirigible'],
+    ['4', 'Fixed-wing single-engine'],
+    ['5', 'Fixed-wing multi-engine'],
+    ['6', 'Rotorcraft'],
+    ['7', 'Weight-shift-control'],
+    ['8', 'Powered Parachute'],
+    ['9', 'Gyroplane'],
+    ['H', 'Hybrid Lift'],
+    ['O', 'Other'],
+  ] as const;
+
+  it('names every code with its label in code order', () => {
+    expect(AIRCRAFT_TYPE_CODE_LIST).toBe(
+      faaTypes.map(([code, label]) => `${code} ${label}`).join(', '),
+    );
+  });
+
+  it.each(faaTypes)('lists the label the decoder returns for %s', (code, label) => {
+    expect(decodeTypeAircraft(code)).toBe(label);
+    expect(AIRCRAFT_TYPE_CODE_LIST).toContain(`${code} ${label}`);
+  });
+});
 
 describe('approved operations decoder', () => {
   it('decodes multiple Standard operations and preserves unknown fragments', () => {

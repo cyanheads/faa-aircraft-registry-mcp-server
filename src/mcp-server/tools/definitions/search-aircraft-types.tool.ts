@@ -9,6 +9,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { AIRCRAFT_TYPE_CODE_LIST } from '@/services/registry/decode.js';
 import { DESIGNATOR_SPELLING_BUDGET } from '@/services/registry/normalize.js';
 import { getRegistryService } from '@/services/registry/registry-service.js';
 import { mirrorLoadingError } from '../../_mirror-errors.js';
@@ -57,7 +58,7 @@ export const searchAircraftTypesTool = tool('faa_search_aircraft_types', {
       .string()
       .optional()
       .describe(
-        'FAA aircraft type code: 1–9, H (Hybrid Lift), O (Other), exact match. Trimmed and uppercased; blank is unset.',
+        `FAA aircraft type code, exact match: ${AIRCRAFT_TYPE_CODE_LIST}. Trimmed and uppercased; blank is unset.`,
       ),
     category: z
       .string()
@@ -65,7 +66,10 @@ export const searchAircraftTypesTool = tool('faa_search_aircraft_types', {
       .describe(
         'Aircraft category code: 1 (Land), 2 (Sea), 3 (Amphibian), exact match. Trimmed; blank is unset.',
       ),
-    limit: searchLimitSchema,
+    // A getter: FAA_CLAMP_LIMITS is read on the first shape read, not at import.
+    get limit() {
+      return searchLimitSchema();
+    },
     offset: z
       .number()
       .int()
@@ -91,7 +95,7 @@ export const searchAircraftTypesTool = tool('faa_search_aircraft_types', {
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
       when: 'aircraftType is not 1–9, H or O.',
-      recovery: 'Provide aircraftType as 1–9, H (Hybrid Lift) or O (Other).',
+      recovery: `Provide aircraftType as one code: ${AIRCRAFT_TYPE_CODE_LIST}.`,
     },
     {
       reason: 'invalid_category',

@@ -6,6 +6,7 @@
  */
 
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
+import { AIRCRAFT_TYPE_CODE_LIST } from './decode.js';
 
 const EXACT_FILTER_RULES = {
   state: {
@@ -22,7 +23,7 @@ const EXACT_FILTER_RULES = {
   aircraftType: {
     pattern: /^[1-9HO]$/,
     reason: 'invalid_aircraft_type',
-    expected: 'one FAA aircraft type code: 1–9, H or O',
+    expected: `one FAA aircraft type code: ${AIRCRAFT_TYPE_CODE_LIST}`,
   },
   category: {
     pattern: /^[1-3]$/,
@@ -57,14 +58,15 @@ export function normalizeExactFilter(
 }
 
 /**
- * Canonicalize an N-number to the registry's storage form: uppercase, no leading
- * `N`, no internal whitespace. Accepts `N12345`, `n12345`, or `12345`. The FAA
- * stores numbers without the leading N; lookups normalize before hitting the
- * index.
+ * Canonicalize an N-number to the registry's storage form: uppercase, no
+ * whitespace, no leading `N` or `N-`. Accepts `N12345`, `n12345`, `N-12345`,
+ * `N - 12345`, or `12345`; only the one hyphen directly after the leading `N`
+ * (once whitespace is removed) is dropped, so a hyphen anywhere else stays and
+ * fails {@link isValidNNumber}. The FAA stores numbers without the leading N;
+ * lookups normalize before hitting the index.
  */
 export function normalizeNNumber(input: string): string {
-  const trimmed = input.trim().toUpperCase().replace(/\s+/g, '');
-  return trimmed.startsWith('N') ? trimmed.slice(1) : trimmed;
+  return input.toUpperCase().replace(/\s+/g, '').replace(/^N-?/, '');
 }
 
 /** Render the conventional display form with the leading `N`. */

@@ -682,3 +682,176 @@ describe('RegistryService — empty-but-ready mirror (issue #7)', () => {
     ).rejects.toMatchObject({ data: { reason: 'mirror_empty' } });
   });
 });
+
+const { CANCEL_DATE_PATTERN, normalizeCancelDate } = await import(
+  '@/services/registry/registry-search.js'
+);
+
+/** Gregorian calendar validity, computed arithmetically and independent of the pattern. */
+function isCalendarDate(year: number, month: number, day: number): boolean {
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return days !== undefined && day >= 1 && day <= days;
+}
+
+const isoDate = (year: number, month: number, day: number) =>
+  `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+
+describe('RegistryService — cancellation search validation', () => {
+  type Filters = Parameters<RegistryService['searchCancellations']>[0];
+  let service: RegistryService;
+  beforeEach(async () => {
+    service = await makeService(true);
+  });
+  afterEach(async () => {
+    await service.mirrorInstance.close();
+  });
+
+  const search = (filters: Omit<Filters, 'limit' | 'offset'>) =>
+    service.searchCancellations({ ...filters, limit: 25, offset: 0 }, ctx);
+  const reason = (value: string) => ({
+    code: JsonRpcErrorCode.ValidationError,
+    data: { reason: value },
+  });
+
+  it('fails no_filters when every filter is absent, empty, or whitespace', async () => {
+    for (const filters of [
+      {},
+      {
+        serialNumber: '',
+        manufacturerModelCode: ' ',
+        exportCountry: '\t',
+        cancelDateFrom: '  ',
+        cancelDateTo: '\n',
+      },
+    ]) {
+      await expect(search(filters), JSON.stringify(filters)).rejects.toMatchObject(
+        reason('no_filters'),
+      );
+    }
+  });
+
+  it('treats a blank filter as unset beside a real one', async () => {
+    const blanks = {
+      manufacturerModelCode: ' ',
+      exportCountry: '',
+      cancelDateFrom: ' ',
+      cancelDateTo: '',
+    };
+    const only = await search({ serialNumber: '172S9001' });
+    expect(only.totalCount).toBe(4);
+    expect(await search({ ...blanks, serialNumber: '172S9001' })).toEqual(only);
+  });
+
+  it.each(['2072', '20727145', 'ABC-1', '2072 7', '2072714X', 'ÄBCDE'])(
+    'fails invalid_code for manufacturerModelCode %j',
+    async (manufacturerModelCode) => {
+      await expect(
+        search({ manufacturerModelCode, serialNumber: '172S9001' }),
+      ).rejects.toMatchObject(reason('invalid_code'));
+    },
+  );
+
+  it('accepts a five-character or 6–7-character code in any case, trimmed', async () => {
+    expect((await search({ manufacturerModelCode: ' 20727 ' })).totalCount).toBe(9);
+    expect((await search({ manufacturerModelCode: '2072714' })).totalCount).toBe(2);
+    expect((await search({ manufacturerModelCode: '207271' })).totalCount).toBe(0);
+    await expect(search({ manufacturerModelCode: 'zz9zz' })).resolves.toMatchObject({
+      totalCount: 0,
+    });
+  });
+
+  it.each([
+    '2023-02-29',
+    '1900-02-29',
+    '2024-02-30',
+    '2024-04-31',
+    '2024-13-01',
+    '2024-00-10',
+    '2024-01-00',
+    '2024-1-01',
+    '20240101',
+    '2024-01-01T00:00',
+    '2024/01/01',
+    'yesterday',
+    '２０２４-01-01',
+  ])('fails invalid_date for %j on either bound', async (date) => {
+    for (const field of ['cancelDateFrom', 'cancelDateTo'] as const) {
+      await expect(search({ [field]: date })).rejects.toMatchObject(reason('invalid_date'));
+    }
+  });
+
+  it('accepts leap days, padded dates, and equal bounds', async () => {
+    for (const filters of [
+      { cancelDateFrom: '2024-02-29' },
+      { cancelDateFrom: '2000-02-29' },
+      { cancelDateTo: ' 2020-01-01 ' },
+      { cancelDateFrom: '2020-01-01', cancelDateTo: '2020-01-01' },
+    ]) {
+      await expect(search(filters), JSON.stringify(filters)).resolves.toMatchObject({
+        cap: 25,
+      });
+    }
+  });
+
+  it('fails invalid_date_range when cancelDateFrom is after cancelDateTo', async () => {
+    await expect(
+      search({ cancelDateFrom: '2021-01-01', cancelDateTo: '2020-12-31' }),
+    ).rejects.toMatchObject(reason('invalid_date_range'));
+  });
+
+  it('rejects caller input before reading an empty-but-ready mirror', async () => {
+    const handle = await service.mirrorInstance.raw();
+    handle.exec('DELETE FROM registration');
+    await expect(search({})).rejects.toMatchObject(reason('no_filters'));
+    await expect(search({ manufacturerModelCode: 'X' })).rejects.toMatchObject(
+      reason('invalid_code'),
+    );
+    await expect(search({ cancelDateFrom: '2023-02-29' })).rejects.toMatchObject(
+      reason('invalid_date'),
+    );
+    await expect(search({ serialNumber: '172S9001' })).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'mirror_empty' },
+    });
+  });
+});
+
+describe('cancel-date grammar', () => {
+  it('matches exactly the Gregorian calendar dates of every year, leap days included', () => {
+    const mismatches: string[] = [];
+    const check = (year: number, month: number, day: number) => {
+      const date = isoDate(year, month, day);
+      if (CANCEL_DATE_PATTERN.test(date) !== isCalendarDate(year, month, day))
+        mismatches.push(date);
+    };
+    for (let year = 0; year <= 9999; year++) {
+      for (const day of [28, 29, 30]) check(year, 2, day);
+    }
+    for (const year of [0, 1, 4, 100, 400, 1900, 1999, 2000, 2023, 2024, 2100, 2400, 9996, 9999]) {
+      for (let month = 0; month <= 13; month++) {
+        for (let day = 0; day <= 32; day++) check(year, month, day);
+      }
+    }
+    expect(mismatches).toEqual([]);
+  });
+
+  it('admits a blank or padded value and normalizes it the way the search does', () => {
+    for (const [input, normalized] of [
+      ['', undefined],
+      ['   ', undefined],
+      [' \t2024-02-29\n', '2024-02-29'],
+      ['2019-07-04', '2019-07-04'],
+    ] as const) {
+      expect(CANCEL_DATE_PATTERN.test(input), JSON.stringify(input)).toBe(true);
+      expect(normalizeCancelDate(input, 'cancelDateFrom')).toBe(normalized);
+    }
+    expect(normalizeCancelDate(undefined, 'cancelDateTo')).toBeUndefined();
+    for (const input of ['2024-02-29 x', '2024-02-292', 'x2024-02-29', '2024 -02-29']) {
+      expect(CANCEL_DATE_PATTERN.test(input), input).toBe(false);
+      expect(() => normalizeCancelDate(input, 'cancelDateTo')).toThrow(
+        expect.objectContaining({ data: { reason: 'invalid_date' } }),
+      );
+    }
+  });
+});

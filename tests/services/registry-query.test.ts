@@ -1,18 +1,24 @@
 /** @fileoverview Query behavior over a synthetic registry mirror. */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { openSqliteHandle, type SqlValue } from '@cyanheads/mcp-ts-core/mirror';
+import { openSqliteHandle, type SqliteHandle, type SqlValue } from '@cyanheads/mcp-ts-core/mirror';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CLASSIFICATION_RULE } from '@/services/registry/ingest.js';
 import {
   DESIGNATOR_SPELLING_BUDGET,
   type FtsTermMatch,
   toFtsMatch,
 } from '@/services/registry/normalize.js';
+import { visibleManufacturer, visibleModel } from '@/services/registry/registry-search.js';
 import { RegistryService } from '@/services/registry/registry-service.js';
 import { REGISTRY_GENERATION_TABLE } from '@/services/registry/schema.js';
 import type { RegistrationSearchFilters } from '@/services/registry/types.js';
-import { buildFixtureDb, tempDbPath } from '../fixtures/build-fixture-db.js';
+import {
+  buildFixtureDb,
+  markClassificationCurrent,
+  tempDbPath,
+} from '../fixtures/build-fixture-db.js';
 
 const ctx = createMockContext();
 const page = { limit: 25, offset: 0 };
@@ -859,21 +865,23 @@ describe('designator spellings in both searches', () => {
     await buildFixtureDb(path);
     service = openService(path, true);
     const handle = await service.mirrorInstance.raw();
+    markClassificationCurrent(handle);
     handle.exec(`
-      INSERT INTO aircraft_ref (code, mfr, model, builder_cert_code, manufacturer_redacted) VALUES
-        ('7101001', 'PIPER', 'PA-28-181', '0', 0),
-        ('7101002', 'PIPER', 'PA-28R-201', '0', 0),
-        ('7101003', 'PIPER', 'PA-32R-301', '0', 0),
-        ('7101004', 'CIRRUS', 'SR22', '0', 0),
-        ('7101005', 'CIRRUS', 'SR-22', '0', 0),
-        ('7101006', 'ROBINSON', 'R44 II', '0', 0),
-        ('7101007', 'DE HAVILLAND', 'DHC-6-300', '0', 0),
-        ('7101008', 'BELL', 'UH-1H', '0', 0),
-        ('7101009', 'BELL', 'UH-1B', '0', 0),
-        ('7101010', 'VOUGHT', 'F4U-1', '0', 0),
-        ('7101011', 'VOUGHT', 'F4U-1D', '0', 0),
-        ('0560008', 'JOHN SMITH', 'RV-8', '1', 1),
-        ('0560009', 'VANS AIRCRAFT', 'RV-8', '1', 0);
+      INSERT INTO aircraft_ref
+        (code, mfr, model, builder_cert_code, manufacturer_redacted, model_redacted) VALUES
+        ('7101001', 'PIPER', 'PA-28-181', '0', 0, 0),
+        ('7101002', 'PIPER', 'PA-28R-201', '0', 0, 0),
+        ('7101003', 'PIPER', 'PA-32R-301', '0', 0, 0),
+        ('7101004', 'CIRRUS', 'SR22', '0', 0, 0),
+        ('7101005', 'CIRRUS', 'SR-22', '0', 0, 0),
+        ('7101006', 'ROBINSON', 'R44 II', '0', 0, 0),
+        ('7101007', 'DE HAVILLAND', 'DHC-6-300', '0', 0, 0),
+        ('7101008', 'BELL', 'UH-1H', '0', 0, 0),
+        ('7101009', 'BELL', 'UH-1B', '0', 0, 0),
+        ('7101010', 'VOUGHT', 'F4U-1', '0', 0, 0),
+        ('7101011', 'VOUGHT', 'F4U-1D', '0', 0, 0),
+        ('0560008', 'JOHN SMITH', 'RV-8', '1', 1, 0),
+        ('0560009', 'VANS AIRCRAFT', 'RV-8', '1', 0, 0);
       INSERT INTO aircraft_ref_fts (code, mfr, model) SELECT code, mfr, model FROM aircraft_ref
         WHERE code GLOB '71010*' OR code GLOB '056000*';
       INSERT INTO registration (n_number, mfr_mdl_code, make, model, owner_name) VALUES
@@ -979,6 +987,805 @@ describe('designator spellings in both searches', () => {
       expect(await owners('&')).toEqual([]);
     } finally {
       await open.mirrorInstance.close();
+    }
+  });
+});
+
+/**
+ * Stored builder classification is trusted only while the classification record
+ * names this release's rule and the generation being served; a builder-certification
+ * 1/2 model's classification is trusted on the same terms. Codes 05800xx:
+ * 01 builder-certification 1 public (type 4, sorts before CESSNA), 02 certification 2
+ * public, 03 certification 1 withheld, 04 type certificated, 05 type certificated
+ * and unclassified, 06 uncoded and classified public.
+ */
+describe('classification currency', () => {
+  let path: string;
+  let service: RegistryService;
+  let handle: SqliteHandle;
+
+  const states: Record<string, () => void> = {
+    current: () => markClassificationCurrent(handle),
+    'a newer generation': () => {
+      markClassificationCurrent(handle);
+      handle.exec(`UPDATE ${REGISTRY_GENERATION_TABLE} SET generation = generation + 1`);
+    },
+    'another rule': () => markClassificationCurrent(handle, CLASSIFICATION_RULE + 1),
+    'no record': () => {
+      markClassificationCurrent(handle);
+      handle.exec('DELETE FROM registry_classification');
+    },
+    'no generation marker': () => {
+      markClassificationCurrent(handle);
+      handle.exec(`DELETE FROM ${REGISTRY_GENERATION_TABLE}`);
+    },
+  };
+  const named = [
+    ['0580001', 'AARDVARK BUILDER'],
+    ['0580002', 'KIT WORKS'],
+    ['0580003', 'PRIVATE BUILDER'],
+    ['0580004', 'TYPE MAKER'],
+    ['0580005', 'OLD TYPE MAKER'],
+    ['0580006', 'UNCODED MAKER'],
+  ];
+  const gate = (redact: boolean) =>
+    handle
+      .prepare<{ code: string; make: string | null }>(
+        `SELECT code, ${visibleManufacturer('ref.mfr', redact)} AS make
+           FROM aircraft_ref AS ref WHERE code GLOB '05800*' ORDER BY code`,
+      )
+      .all()
+      .map(({ code, make }) => [code, make]);
+
+  beforeEach(async () => {
+    path = tempDbPath();
+    await buildFixtureDb(path);
+    service = openService(path, true);
+    handle = await service.mirrorInstance.raw();
+    handle.exec(`
+      INSERT INTO aircraft_ref
+        (code, mfr, model, aircraft_type_code, builder_cert_code, manufacturer_redacted, model_redacted) VALUES
+        ('0580001', 'AARDVARK BUILDER', 'AB-1', '4', '1', 0, 0),
+        ('0580002', 'KIT WORKS', 'KW-2', '6', '2', 0, 0),
+        ('0580003', 'PRIVATE BUILDER', 'PB-3', '6', '1', 1, 0),
+        ('0580004', 'TYPE MAKER', 'TM-4', '6', '0', 0, 0),
+        ('0580005', 'OLD TYPE MAKER', 'TM-5', '6', '0', NULL, NULL),
+        ('0580006', 'UNCODED MAKER', 'UM-6', '6', NULL, 0, NULL);
+      INSERT INTO aircraft_ref_fts (code, mfr, model)
+        SELECT code, mfr, model FROM aircraft_ref WHERE code GLOB '05800*';
+      INSERT INTO registration (n_number, mfr_mdl_code, make, model, kit_mfr, state) VALUES
+        ('58A', '0580001', 'AARDVARK BUILDER', 'AB-1', 'aardvark builder', 'WA');
+      INSERT INTO dereg (n_number, mfr_mdl_code, cancel_date) VALUES ('58B', '0580001', '2021-01-01');
+    `);
+  });
+
+  afterEach(async () => {
+    await service.mirrorInstance.close();
+  });
+
+  it.each([
+    ['current', ['0580001', '0580002', '0580004', '0580005', '0580006']],
+    ['a newer generation', ['0580004', '0580005', '0580006']],
+    ['another rule', ['0580004', '0580005', '0580006']],
+    ['no record', ['0580004', '0580005', '0580006']],
+    ['no generation marker', ['0580004', '0580005', '0580006']],
+  ])('with %s, the gate publishes %j and redaction off publishes every name', (state, visible) => {
+    states[state]?.();
+    expect(gate(true)).toEqual(
+      named.map(([code, name]) => [code, visible.includes(String(code)) ? name : null]),
+    );
+    expect(gate(false)).toEqual(named);
+  });
+
+  const surfaces = async (on: RegistryService) => ({
+    lookup: await on.lookupRegistration('N58A', ctx),
+    type: (await on.getAircraftType('0580001', ctx))?.manufacturer,
+    status: await on.getRegistrationStatus('N58B', ctx),
+    byName: await on.searchRegistrations({ ...page, makeModel: 'aardvark' }, ctx),
+    byModel: await on.searchRegistrations({ ...page, makeModel: 'ab-1' }, ctx),
+    typesByName: (await on.searchAircraftTypes({ ...page, query: 'aardvark builder' }, ctx))
+      .totalCount,
+    browse: (await on.searchAircraftTypes({ ...page, aircraftType: '4' }, ctx)).items.map(
+      ({ code, manufacturer }) => [code, manufacturer],
+    ),
+  });
+
+  it('shows, matches and sorts a classified builder name on every surface while current', async () => {
+    states.current?.();
+    const shown = await surfaces(service);
+    expect(shown.lookup).toMatchObject({
+      make: 'AARDVARK BUILDER',
+      kitManufacturer: 'aardvark builder',
+    });
+    expect(shown.type).toBe('AARDVARK BUILDER');
+    expect(shown.status).toMatchObject({
+      make: 'AARDVARK BUILDER',
+      cancellations: [{ make: 'AARDVARK BUILDER' }],
+    });
+    expect(shown.byName.items).toMatchObject([{ nNumber: '58A', make: 'AARDVARK BUILDER' }]);
+    expect(shown.byModel.items).toMatchObject([{ nNumber: '58A', make: 'AARDVARK BUILDER' }]);
+    expect(shown.typesByName).toBe(1);
+    expect(shown.browse).toEqual([
+      ['0580001', 'AARDVARK BUILDER'],
+      ['2072714', 'CESSNA'],
+      ['2072715', 'CESSNA'],
+      ['2072716', 'CESSNA'],
+    ]);
+  });
+
+  it('withholds the name and model from output, matching, counts and ordering once the generation moves on', async () => {
+    states['a newer generation']?.();
+    const hidden = await surfaces(service);
+    expect(hidden.lookup).toMatchObject({ nNumber: '58A', manufacturerModelCode: '0580001' });
+    expect(hidden.lookup).not.toHaveProperty('make');
+    expect(hidden.lookup).not.toHaveProperty('model');
+    expect(hidden.lookup).not.toHaveProperty('kitManufacturer');
+    expect(hidden.type).toBeUndefined();
+    expect(hidden.status).toMatchObject({
+      recordType: 'deregistered',
+      manufacturerModelCode: '0580001',
+    });
+    expect(hidden.status).not.toHaveProperty('make');
+    expect(hidden.status).not.toHaveProperty('model');
+    expect(hidden.status.cancellations?.[0]).not.toHaveProperty('make');
+    expect(hidden.status.cancellations?.[0]).not.toHaveProperty('model');
+    expect(hidden.byName).toMatchObject({ totalCount: 0, items: [] });
+    expect(hidden.byModel).toMatchObject({ totalCount: 0, items: [] });
+    expect(hidden.typesByName).toBe(0);
+    expect(hidden.browse).toEqual([
+      ['2072714', 'CESSNA'],
+      ['2072715', 'CESSNA'],
+      ['2072716', 'CESSNA'],
+      ['0580001', undefined],
+    ]);
+    expect(JSON.stringify(hidden)).not.toMatch(/AARDVARK|AB-1/i);
+
+    const open = openService(path, false);
+    try {
+      const unredacted = await surfaces(open);
+      expect(unredacted.lookup).toMatchObject({
+        make: 'AARDVARK BUILDER',
+        kitManufacturer: 'aardvark builder',
+      });
+      expect(unredacted.byName.totalCount).toBe(1);
+      expect(unredacted.browse[0]).toEqual(['0580001', 'AARDVARK BUILDER']);
+    } finally {
+      await open.mirrorInstance.close();
+    }
+  });
+});
+
+/**
+ * The aircraft model gate, under a current classification unless a case says
+ * otherwise. Codes 05901xx, all aircraft type 9:
+ * 01 public builder, withheld model · 02 withheld builder, public model ·
+ * 03 both withheld · 04 both public · 05 type certificated, never classified ·
+ * 06 builder certification 1, model never classified · 07–09 one public builder
+ * whose withheld models (07, 08) would sort before or after its public one (09).
+ */
+describe('aircraft model gate', () => {
+  let path: string;
+  let service: RegistryService;
+  let handle: SqliteHandle;
+  const models = [
+    ['0590101', 'DOE SPECIAL'],
+    ['0590102', 'PB-2'],
+    ['0590103', 'HIDDEN MODEL'],
+    ['0590104', 'OM-4'],
+    ['0590105', 'TM-5'],
+    ['0590106', 'OK-6'],
+    ['0590107', 'ZZ DOE'],
+    ['0590108', 'AA DOE'],
+    ['0590109', 'MM'],
+  ];
+
+  beforeEach(async () => {
+    path = tempDbPath();
+    await buildFixtureDb(path);
+    service = openService(path, true);
+    handle = await service.mirrorInstance.raw();
+    markClassificationCurrent(handle);
+    handle.exec(`
+      INSERT INTO aircraft_ref
+        (code, mfr, model, aircraft_type_code, builder_cert_code, manufacturer_redacted, model_redacted) VALUES
+        ('0590101', 'OPEN BUILDER', 'DOE SPECIAL', '9', '1', 0, 1),
+        ('0590102', 'PRIVATE PERSON', 'PB-2', '9', '1', 1, 0),
+        ('0590103', 'HIDDEN NAME', 'HIDDEN MODEL', '9', '2', 1, 1),
+        ('0590104', 'OPEN MAKER', 'OM-4', '9', '2', 0, 0),
+        ('0590105', 'TYPE MAKER', 'TM-5', '9', '0', NULL, NULL),
+        ('0590106', 'OLD KIT MAKER', 'OK-6', '9', '1', 0, NULL),
+        ('0590107', 'SAME KIT', 'ZZ DOE', '9', '1', 0, 1),
+        ('0590108', 'SAME KIT', 'AA DOE', '9', '1', 0, 1),
+        ('0590109', 'SAME KIT', 'MM', '9', '1', 0, 0);
+      INSERT INTO aircraft_ref_fts (code, mfr, model)
+        SELECT code, mfr, model FROM aircraft_ref WHERE code GLOB '05901*' ORDER BY code;
+      INSERT INTO registration (n_number, serial_number, mfr_mdl_code, make, model, state)
+        SELECT '59' || substr(code, 6) || 'G', 'SN-' || substr(code, 6), code, mfr, model, 'WA'
+          FROM aircraft_ref WHERE code GLOB '05901*' ORDER BY code;
+      UPDATE registration SET kit_model = 'doe special' WHERE n_number = '5901G';
+      UPDATE registration SET kit_model = 'PB-2' WHERE n_number = '5902G';
+      UPDATE registration SET kit_model = 'OTHER KIT' WHERE n_number = '5903G';
+      INSERT INTO dereg (n_number, mfr_mdl_code, cancel_date, owner_name) VALUES
+        ('5951G', '0590101', '2021-01-01', 'DOE JANE'),
+        ('5954G', '0590104', '2020-01-01', 'OPEN OWNER');
+    `);
+  });
+
+  afterEach(async () => {
+    await service.mirrorInstance.close();
+  });
+
+  const states: Record<string, () => void> = {
+    current: () => undefined,
+    'a newer generation': () =>
+      handle.exec(`UPDATE ${REGISTRY_GENERATION_TABLE} SET generation = generation + 1`),
+    'another rule': () => markClassificationCurrent(handle, CLASSIFICATION_RULE + 1),
+    'no record': () => handle.exec('DELETE FROM registry_classification'),
+    'no generation marker': () => handle.exec(`DELETE FROM ${REGISTRY_GENERATION_TABLE}`),
+  };
+  const gate = (redact: boolean) =>
+    handle
+      .prepare<{ code: string; model: string | null }>(
+        `SELECT code, ${visibleModel('ref.model', redact)} AS model
+           FROM aircraft_ref AS ref WHERE code GLOB '05901*' ORDER BY code`,
+      )
+      .all()
+      .map(({ code, model }) => [code, model]);
+  const typeCertificatedOnly = ['0590105'];
+
+  it.each([
+    ['current', ['0590102', '0590104', '0590105', '0590109']],
+    ['a newer generation', typeCertificatedOnly],
+    ['another rule', typeCertificatedOnly],
+    ['no record', typeCertificatedOnly],
+    ['no generation marker', typeCertificatedOnly],
+  ])('with %s, the gate publishes %j and redaction off publishes every model', (state, visible) => {
+    states[state]?.();
+    expect(gate(true)).toEqual(
+      models.map(([code, model]) => [code, visible.includes(String(code)) ? model : null]),
+    );
+    expect(gate(false)).toEqual(models);
+  });
+
+  const registrations = async (makeModel: string, on = service) => {
+    const result = await on.searchRegistrations({ ...page, makeModel }, ctx);
+    expect(result.totalCount).toBe(result.items.length);
+    return result.items.map(({ nNumber }) => nNumber);
+  };
+  const types = async (query: string, on = service) => {
+    const result = await on.searchAircraftTypes({ ...page, query }, ctx);
+    expect(result.totalCount).toBe(result.items.length);
+    return result.items.map(({ code }) => code);
+  };
+
+  it.each([
+    ['open builder', ['5901G'], ['0590101'], 'a public builder name beside a withheld model'],
+    ['old kit maker', ['5906G'], ['0590106'], 'a public builder name, unclassified model'],
+    ['doe', [], [], 'a withheld model alone'],
+    ['open doe', [], [], 'a public builder name with a withheld model term'],
+    ['ok-6', [], [], 'an unclassified builder-certification 1 model'],
+    ['pb-2', ['5902G'], ['0590102'], 'a public model beside a withheld builder name'],
+    ['private pb-2', [], [], 'a public model with a withheld builder term'],
+    ['hidden', [], [], 'a builder name and model both withheld'],
+    ['open om-4', ['5904G'], ['0590104'], 'a public builder name and model together'],
+    ['tm-5', ['5905G'], ['0590105'], 'a type-certificated model'],
+  ])('matches %j to %j and %j: %s', async (text, rows, codes) => {
+    expect(await registrations(text)).toEqual(rows);
+    expect(await types(text)).toEqual(codes);
+  });
+
+  it('matches every model and builder name with redaction off', async () => {
+    const open = openService(path, false);
+    try {
+      expect(await registrations('doe', open)).toEqual(['5901G', '5907G', '5908G']);
+      expect(await types('doe', open)).toEqual(['0590101', '0590108', '0590107']);
+      expect(await registrations('hidden', open)).toEqual(['5903G']);
+      expect(await registrations('ok-6', open)).toEqual(['5906G']);
+    } finally {
+      await open.mirrorInstance.close();
+    }
+  });
+
+  it('orders a type browse without letting a withheld model decide a position', async () => {
+    const browse = async (on: RegistryService, limit: number, offset: number) =>
+      (await on.searchAircraftTypes({ aircraftType: '9', limit, offset }, ctx)).items.map(
+        ({ code, model }) => [code, model],
+      );
+    const whole = await browse(service, 25, 0);
+    expect(whole).toEqual([
+      ['0590106', undefined],
+      ['0590101', undefined],
+      ['0590104', 'OM-4'],
+      ['0590107', undefined],
+      ['0590108', undefined],
+      ['0590109', 'MM'],
+      ['0590105', 'TM-5'],
+      ['0590103', undefined],
+      ['0590102', 'PB-2'],
+    ]);
+    const walked: (string | undefined)[][] = [];
+    for (let offset = 0; offset <= whole.length; offset += 2) {
+      walked.push(...(await browse(service, 2, offset)));
+    }
+    expect(walked).toEqual(whole);
+    expect(await browse(service, 2, whole.length)).toEqual([]);
+    const open = openService(path, false);
+    try {
+      expect((await browse(open, 25, 0)).map(([code]) => code)).toEqual([
+        '0590103',
+        '0590106',
+        '0590101',
+        '0590104',
+        '0590102',
+        '0590108',
+        '0590109',
+        '0590107',
+        '0590105',
+      ]);
+    } finally {
+      await open.mirrorInstance.close();
+    }
+  });
+
+  it('keeps exact filters and the type lookup returning the record without its model', async () => {
+    for (const filters of [{ manufacturerModelCode: '0590101' }, { serialNumber: 'sn-01' }]) {
+      const { totalCount, items } = await service.searchRegistrations({ ...page, ...filters }, ctx);
+      expect(totalCount).toBe(1);
+      expect(items[0]).toMatchObject({ nNumber: '5901G', make: 'OPEN BUILDER' });
+      expect(items[0]).not.toHaveProperty('model');
+    }
+    const type = await service.getAircraftType('0590101', ctx);
+    expect(type).toMatchObject({ code: '0590101', manufacturer: 'OPEN BUILDER' });
+    expect(type).not.toHaveProperty('model');
+  });
+
+  it('withholds a kit model only where it repeats a withheld model', async () => {
+    const record = async (nNumber: string, on = service) => {
+      const found = await on.lookupRegistration(nNumber, ctx);
+      return [found?.model, found?.kitModel];
+    };
+    expect(await record('5901G')).toEqual([undefined, undefined]);
+    expect(await record('5902G')).toEqual(['PB-2', 'PB-2']);
+    expect(await record('5903G')).toEqual([undefined, 'OTHER KIT']);
+    const open = openService(path, false);
+    try {
+      expect(await record('5901G', open)).toEqual(['DOE SPECIAL', 'doe special']);
+    } finally {
+      await open.mirrorInstance.close();
+    }
+  });
+
+  it('withholds the model from status cancellation rows and the cancellation search', async () => {
+    const open = openService(path, false);
+    try {
+      for (const [mode, reader] of [
+        ['redacted', service],
+        ['open', open],
+      ] as const) {
+        const shown = mode === 'open' ? 'DOE SPECIAL' : undefined;
+        const status = await reader.getRegistrationStatus('5951G', ctx);
+        if (status.recordType !== 'deregistered')
+          throw new Error(`${mode}: 5951G not deregistered`);
+        expect([status.make, status.model], mode).toEqual(['OPEN BUILDER', shown]);
+        expect(
+          status.cancellations?.map(({ model }) => model),
+          mode,
+        ).toEqual([shown]);
+        const page = await reader.searchCancellations(
+          { manufacturerModelCode: '05901', limit: 25, offset: 0 },
+          ctx,
+        );
+        expect(
+          page.items.map(({ nNumber, make, model }) => [nNumber, make, model]),
+          mode,
+        ).toEqual([
+          ['5951G', 'OPEN BUILDER', shown],
+          ['5954G', 'OPEN MAKER', 'OM-4'],
+        ]);
+        expect(JSON.stringify(page), mode).not.toMatch(/DOE JANE|OPEN OWNER/);
+      }
+    } finally {
+      await open.mirrorInstance.close();
+    }
+  });
+});
+
+/**
+ * Cancellation search over the fixture's DEREG rows (build-fixture-db.ts):
+ * serial 172S9001 under 610DR–613DR, SPX-1 on code 1234567, the 2020-01-01 group
+ * 619DR–621DR with two 620DR rows that tie on N-number and date, the undated
+ * CANADA export 622DR, and the original 404ER.
+ */
+describe('cancellation search', () => {
+  type Filters = Omit<Parameters<RegistryService['searchCancellations']>[0], 'limit' | 'offset'>;
+  let path: string;
+  let service: RegistryService;
+
+  beforeEach(async () => {
+    path = tempDbPath();
+    await buildFixtureDb(path);
+    service = openService(path, true);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await service.mirrorInstance.close();
+  });
+
+  const search = (filters: Filters, limit = 25, offset = 0) =>
+    service.searchCancellations({ ...filters, limit, offset }, ctx);
+  const rows = async (filters: Filters) =>
+    (await search(filters)).items.map(({ nNumber, serialNumber }) => `${nNumber} ${serialNumber}`);
+  const ownerData =
+    /DEREG OWNER|PRIVATE LANE|PHYSICAL LANE|PRIVATE CITY|PRIVATE COUNTY|UNIT 4|97001|FORMER OWNER|OLD RAMP|PHYSICAL RAMP|98057/;
+
+  it('finds a padded lowercase serial as its stored form, newest first and undated last', async () => {
+    const stored = await rows({ serialNumber: '172S9001' });
+    expect(stored).toEqual([
+      '611DR 172S9001',
+      '610DR 172S9001',
+      '613DR 172S9001',
+      '612DR 172S9001',
+    ]);
+    expect(await rows({ serialNumber: ' 172s9001 ' })).toEqual(stored);
+    expect(await rows({ serialNumber: '172S900' })).toEqual([]);
+  });
+
+  it('keeps every series of a five-character code and only the exact code at six or seven', async () => {
+    expect(await rows({ serialNumber: '172S9001', manufacturerModelCode: ' 20727 ' })).toEqual([
+      '611DR 172S9001',
+      '610DR 172S9001',
+      '612DR 172S9001',
+    ]);
+    expect(await rows({ serialNumber: '172S9001', manufacturerModelCode: '2072714' })).toEqual([
+      '610DR 172S9001',
+    ]);
+    expect(await rows({ manufacturerModelCode: '2072714' })).toEqual([
+      '404ER DEREG-SN',
+      '610DR 172S9001',
+    ]);
+    expect(await rows({ manufacturerModelCode: '207271' })).toEqual([]);
+    const handle = await service.mirrorInstance.raw();
+    handle.exec(`
+      INSERT INTO dereg (n_number, serial_number, mfr_mdl_code, cancel_date)
+      VALUES ('630DR', 'SHORT-1', '207271', '2015-01-01'), ('631DR', 'NEXT-1', '20728', '2015-01-01');
+    `);
+    expect(await rows({ manufacturerModelCode: '207271' })).toEqual(['630DR SHORT-1']);
+    const five = await rows({ manufacturerModelCode: '20727' });
+    expect(five).toContain('630DR SHORT-1');
+    expect(five).not.toContain('631DR NEXT-1');
+    expect(await rows({ manufacturerModelCode: '20728' })).toEqual(['631DR NEXT-1']);
+  });
+
+  it("matches the export country as a case-insensitive prefix, never the owner's country", async () => {
+    const canada = [
+      '619DR TIE-3',
+      '620DR TIE-1',
+      '620DR TIE-2',
+      '610DR 172S9001',
+      '622DR UNDATED-1',
+    ];
+    expect(await rows({ exportCountry: 'CANADA' })).toEqual(canada);
+    expect(await rows({ exportCountry: ' can ' })).toEqual(canada);
+    const china = await search({ exportCountry: 'china' });
+    expect(china.items.map(({ nNumber, exportCountry }) => [nNumber, exportCountry])).toEqual([
+      ['613DR', 'CHINA PEOPLES REP'],
+    ]);
+    expect(await rows({ exportCountry: 'korea rep of (s)' })).toEqual(['614DR SPX-1']);
+    // LIKE wildcards in the input are literal characters, not patterns.
+    for (const exportCountry of ['C%', '_ANADA', '%', 'CANADA_']) {
+      expect(await rows({ exportCountry }), exportCountry).toEqual([]);
+    }
+    // 621DR's owner lives in CANADA (physical_country) but no export country is recorded.
+    expect(await rows({ exportCountry: 'US' })).toEqual([]);
+  });
+
+  it('bounds cancel dates inclusively and never matches an undated row', async () => {
+    expect(await rows({ cancelDateFrom: '2019-03-04', cancelDateTo: '2020-01-01' })).toEqual([
+      '619DR TIE-3',
+      '620DR TIE-1',
+      '620DR TIE-2',
+      '621DR TIE-4',
+      '610DR 172S9001',
+    ]);
+    expect(await rows({ cancelDateFrom: '2022-07-15' })).toEqual(['611DR 172S9001']);
+    expect(await rows({ cancelDateTo: ' 2017-05-05 ' })).toEqual(['614DR SPX-1']);
+    expect(await rows({ cancelDateFrom: '2020-01-02', cancelDateTo: '2020-06-14' })).toEqual([]);
+    expect(await rows({ cancelDateFrom: '2020-01-01', cancelDateTo: '2020-01-01' })).toHaveLength(
+      4,
+    );
+    for (const bounds of [
+      { cancelDateFrom: '0000-01-01' },
+      { cancelDateTo: '9999-12-31' },
+      { cancelDateFrom: '0000-01-01', cancelDateTo: '9999-12-31' },
+    ]) {
+      const all = await search(bounds);
+      expect(all.totalCount, JSON.stringify(bounds)).toBe(9);
+      const numbers = all.items.map(({ nNumber }) => nNumber);
+      expect(numbers).not.toContain('612DR');
+      expect(numbers).not.toContain('622DR');
+      expect(all.items.every(({ cancelDate }) => cancelDate !== undefined)).toBe(true);
+    }
+  });
+
+  it('pages an unchanged snapshot without repeating or skipping tied rows', async () => {
+    const pages = await Promise.all(
+      [0, 2, 4, 6].map((offset) => search({ exportCountry: 'canada' }, 2, offset)),
+    );
+    expect(
+      pages.map(({ items }) =>
+        items.map(({ nNumber, serialNumber }) => `${nNumber} ${serialNumber}`),
+      ),
+    ).toEqual([
+      ['619DR TIE-3', '620DR TIE-1'],
+      ['620DR TIE-2', '610DR 172S9001'],
+      ['622DR UNDATED-1'],
+      [],
+    ]);
+    expect(pages.map(({ totalCount, truncated, cap }) => [totalCount, truncated, cap])).toEqual([
+      [5, true, 2],
+      [5, true, 2],
+      [5, false, 2],
+      [5, false, 2],
+    ]);
+    for (const filters of [
+      { manufacturerModelCode: '20727' },
+      { cancelDateTo: '2030-01-01' },
+      { serialNumber: '172S9001' },
+    ] satisfies Filters[]) {
+      const whole = await search(filters);
+      const walked: string[] = [];
+      for (let offset = 0; offset <= whole.totalCount; offset++) {
+        const one = await search(filters, 1, offset);
+        expect(one.totalCount).toBe(whole.totalCount);
+        expect(one.truncated).toBe(offset + 1 < whole.totalCount);
+        walked.push(...one.items.map(({ nNumber, serialNumber }) => `${nNumber} ${serialNumber}`));
+      }
+      expect(walked, JSON.stringify(filters)).toEqual(
+        whole.items.map(({ nNumber, serialNumber }) => `${nNumber} ${serialNumber}`),
+      );
+      expect(new Set(walked).size).toBe(walked.length);
+    }
+  });
+
+  it('maps every result field, blanking the FAA zero year and absent reference names', async () => {
+    const { items } = await search({ serialNumber: '172S9001' });
+    expect(items).toEqual([
+      {
+        nNumber: '611DR',
+        nNumberDisplay: 'N611DR',
+        cancelDate: '2022-07-15',
+        serialNumber: '172S9001',
+        manufacturerModelCode: '2072715',
+        make: 'CESSNA',
+        model: '172S',
+        status: { code: '16', label: 'Registration Expired – Pending Cancellation' },
+        modeSCodeHex: 'A81D2E',
+      },
+      {
+        nNumber: '610DR',
+        nNumberDisplay: 'N610DR',
+        cancelDate: '2019-03-04',
+        serialNumber: '172S9001',
+        manufacturerModelCode: '2072714',
+        make: 'CESSNA',
+        model: '172S',
+        status: { code: 'V', label: 'Valid registration' },
+        exportCountry: 'CANADA',
+        yearManufactured: 2001,
+        modeSCodeHex: 'A80B1C',
+      },
+      {
+        nNumber: '613DR',
+        nNumberDisplay: 'N613DR',
+        cancelDate: '2018-01-01',
+        serialNumber: '172S9001',
+        manufacturerModelCode: '1500021',
+        make: 'SCHLEICHER',
+        model: 'ASK 21',
+        status: { code: 'A', label: 'Triennial form mailed, not returned by USPS' },
+        exportCountry: 'CHINA PEOPLES REP',
+        yearManufactured: 1990,
+        modeSCodeHex: 'A84142',
+      },
+      {
+        nNumber: '612DR',
+        nNumberDisplay: 'N612DR',
+        serialNumber: '172S9001',
+        manufacturerModelCode: '2072799',
+        status: { code: '29', label: 'Registration Expired – Pending Cancellation' },
+        modeSCodeHex: 'A82F30',
+      },
+    ]);
+  });
+
+  it('withholds the builder name the status tool withholds and never returns or matches owner data', async () => {
+    const handle = await service.mirrorInstance.raw();
+    handle.exec("UPDATE aircraft_ref SET manufacturer_redacted = 1 WHERE code = '1234567'");
+    const broad: Filters[] = [
+      { cancelDateTo: '9999-12-31' },
+      { manufacturerModelCode: '20727' },
+      { exportCountry: 'c' },
+      { serialNumber: '172S9001' },
+      { serialNumber: 'SPX-1' },
+    ];
+    const open = openService(path, false);
+    try {
+      for (const [mode, reader] of [
+        ['redacted', service],
+        ['open', open],
+      ] as const) {
+        const [row] = (
+          await reader.searchCancellations({ serialNumber: 'spx-1', limit: 25, offset: 0 }, ctx)
+        ).items;
+        if (!row) throw new Error(`${mode}: SPX-1 not found`);
+        expect(row.model, mode).toBe('MODEL X');
+        expect(row.make, mode).toBe(mode === 'open' ? 'SPARSE AERO' : undefined);
+        // The status history row is the search row without the mark and airframe fields.
+        const {
+          nNumber: _nNumber,
+          nNumberDisplay: _display,
+          yearManufactured: _year,
+          modeSCodeHex: _modeS,
+          ...record
+        } = row;
+        const status = await reader.getRegistrationStatus('N614DR', ctx);
+        expect(status.cancellations, mode).toEqual([record]);
+        for (const filters of broad) {
+          const page = await reader.searchCancellations({ ...filters, limit: 200, offset: 0 }, ctx);
+          expect(page.totalCount, `${mode} ${JSON.stringify(filters)}`).toBeGreaterThan(0);
+          expect(JSON.stringify(page), mode).not.toMatch(ownerData);
+        }
+        for (const filters of [
+          { serialNumber: 'DEREG OWNER ONE' },
+          { exportCountry: 'PRIVATE' },
+          { exportCountry: 'DEREG' },
+          { exportCountry: 'OR' },
+        ] satisfies Filters[]) {
+          const page = await reader.searchCancellations({ ...filters, limit: 25, offset: 0 }, ctx);
+          expect(page.totalCount, `${mode} ${JSON.stringify(filters)}`).toBe(0);
+        }
+      }
+    } finally {
+      await open.mirrorInstance.close();
+    }
+  });
+
+  /**
+   * Byte-level pins of the status tool's cancellation rows taken from the code
+   * before the cancellation search shared its projection: key order, the
+   * withheld make, the ungated model, a missing reference row, and tied rows.
+   */
+  it('keeps the status cancellation rows byte-identical in both modes', async () => {
+    const handle = await service.mirrorInstance.raw();
+    handle.exec("UPDATE aircraft_ref SET manufacturer_redacted = 1 WHERE code = '1234567'");
+    const open = openService(path, false);
+    try {
+      const statusJson = async (reader: RegistryService, nNumber: string) =>
+        JSON.stringify(await reader.getRegistrationStatus(nNumber, ctx));
+      expect(await statusJson(service, '614DR')).toBe(
+        '{"nNumber":"614DR","nNumberDisplay":"N614DR","cancellations":[{"cancelDate":"2017-05-05","serialNumber":"SPX-1","manufacturerModelCode":"1234567","model":"MODEL X","exportCountry":"KOREA REP OF (S)","status":{"code":"V","label":"Valid registration"}}],"cancelDate":"2017-05-05","serialNumber":"SPX-1","manufacturerModelCode":"1234567","model":"MODEL X","exportCountry":"KOREA REP OF (S)","status":{"code":"V","label":"Valid registration"},"recordType":"deregistered","modeSCodeHex":"A85354","yearManufactured":2010}',
+      );
+      expect(await statusJson(open, '614DR')).toBe(
+        '{"nNumber":"614DR","nNumberDisplay":"N614DR","cancellations":[{"cancelDate":"2017-05-05","serialNumber":"SPX-1","manufacturerModelCode":"1234567","make":"SPARSE AERO","model":"MODEL X","exportCountry":"KOREA REP OF (S)","status":{"code":"V","label":"Valid registration"}}],"cancelDate":"2017-05-05","serialNumber":"SPX-1","manufacturerModelCode":"1234567","make":"SPARSE AERO","model":"MODEL X","exportCountry":"KOREA REP OF (S)","status":{"code":"V","label":"Valid registration"},"recordType":"deregistered","modeSCodeHex":"A85354","yearManufactured":2010}',
+      );
+      expect(await statusJson(service, '620DR')).toBe(
+        '{"nNumber":"620DR","nNumberDisplay":"N620DR","cancellations":[{"cancelDate":"2020-01-01","serialNumber":"TIE-1","manufacturerModelCode":"2072716","make":"CESSNA","model":"182T","exportCountry":"CANADA","status":{"code":"V","label":"Valid registration"}},{"cancelDate":"2020-01-01","serialNumber":"TIE-2","manufacturerModelCode":"2072716","make":"CESSNA","model":"182T","exportCountry":"CANADA","status":{"code":"V","label":"Valid registration"}}],"cancelDate":"2020-01-01","serialNumber":"TIE-1","manufacturerModelCode":"2072716","make":"CESSNA","model":"182T","exportCountry":"CANADA","status":{"code":"V","label":"Valid registration"},"recordType":"deregistered","modeSCodeHex":"A86566","yearManufactured":2005}',
+      );
+      expect(await statusJson(open, '612DR')).toBe(
+        '{"nNumber":"612DR","nNumberDisplay":"N612DR","cancellations":[{"serialNumber":"172S9001","manufacturerModelCode":"2072799","status":{"code":"29","label":"Registration Expired – Pending Cancellation"}}],"serialNumber":"172S9001","manufacturerModelCode":"2072799","status":{"code":"29","label":"Registration Expired – Pending Cancellation"},"recordType":"deregistered","modeSCodeHex":"A82F30"}',
+      );
+      expect(await statusJson(service, '611DR')).toBe(
+        '{"nNumber":"611DR","nNumberDisplay":"N611DR","cancellations":[{"cancelDate":"2022-07-15","serialNumber":"172S9001","manufacturerModelCode":"2072715","make":"CESSNA","model":"172S","status":{"code":"16","label":"Registration Expired – Pending Cancellation"}}],"cancelDate":"2022-07-15","serialNumber":"172S9001","manufacturerModelCode":"2072715","make":"CESSNA","model":"172S","status":{"code":"16","label":"Registration Expired – Pending Cancellation"},"recordType":"deregistered","modeSCodeHex":"A81D2E"}',
+      );
+    } finally {
+      await open.mirrorInstance.close();
+    }
+  });
+
+  it('pins the count, page and date while another connection publishes a new generation', async () => {
+    const writer = await openSqliteHandle(path, { busyTimeoutMs: 5000 });
+    try {
+      writer.exec(`
+        INSERT INTO ${REGISTRY_GENERATION_TABLE} (id, owner, generation, loading, data_as_of)
+        VALUES (1, 'fixture', 1, 0, '2026-11-09');
+      `);
+      const replace = {
+        ...ctx,
+        log: {
+          ...ctx.log,
+          debug() {
+            writer.transaction(() => {
+              writer.exec(`
+                DELETE FROM dereg WHERE n_number = '619DR';
+                UPDATE ${REGISTRY_GENERATION_TABLE} SET generation = 2, data_as_of = '2026-11-10';
+              `);
+            }, 'immediate');
+          },
+        },
+      };
+      const dates: (string | undefined)[] = [];
+      const record = (snapshot: { dataAsOf?: string }) => {
+        dates.push(snapshot.dataAsOf);
+      };
+      const filters = { exportCountry: 'CANADA', limit: 2, offset: 0 };
+      const old = await service.searchCancellations(filters, replace, record);
+      const updated = await service.searchCancellations(filters, ctx, record);
+      expect(dates).toEqual(['2026-11-09', '2026-11-10']);
+      expect(old.totalCount).toBe(5);
+      expect(old.items.map(({ nNumber }) => nNumber)).toEqual(['619DR', '620DR']);
+      expect(updated.totalCount).toBe(4);
+      expect(updated.items.map(({ serialNumber }) => serialNumber)).toEqual(['TIE-1', 'TIE-2']);
+    } finally {
+      writer.close();
+    }
+  });
+
+  it('serves each filter and the result order from its index in the statements the search issues', async () => {
+    const handle = await service.mirrorInstance.raw();
+    const prepare = handle.prepare.bind(handle);
+    const issued: { sql: string; params: SqlValue[] }[] = [];
+    vi.spyOn(handle, 'prepare').mockImplementation(((sql: string) => {
+      const statement = prepare(sql);
+      const capture = (params: SqlValue[]) => {
+        if (sql.includes('FROM dereg AS d')) issued.push({ sql, params });
+      };
+      return {
+        all: (...params: SqlValue[]) => {
+          capture(params);
+          return statement.all(...params);
+        },
+        get: (...params: SqlValue[]) => {
+          capture(params);
+          return statement.get(...params);
+        },
+        run: (...params: SqlValue[]) => statement.run(...params),
+      };
+    }) as typeof handle.prepare);
+    const plan = ({ sql, params }: { sql: string; params: SqlValue[] }) =>
+      prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(...params)
+        .map(({ detail }) => detail)
+        .join('\n');
+    for (const [filters, index, ordered] of [
+      [{ serialNumber: '172s9001' }, 'idx_dereg_serial_nocase', false],
+      [{ manufacturerModelCode: '2072716' }, 'idx_dereg_mfr_mdl_code', true],
+      [{ manufacturerModelCode: '20727' }, 'idx_dereg_mfr_mdl_code', false],
+      [{ exportCountry: 'canada' }, 'idx_dereg_export_country', false],
+      [{ cancelDateFrom: '2019-01-01', cancelDateTo: '2020-12-31' }, 'idx_dereg_cancel_date', true],
+      [{ cancelDateFrom: '2019-01-01' }, 'idx_dereg_cancel_date', true],
+      [{ cancelDateTo: '2020-12-31' }, 'idx_dereg_cancel_date', true],
+      // Beside another filter, that filter's index finds the rows, not a date-order walk.
+      [
+        { exportCountry: 'canada', cancelDateFrom: '2019-01-01' },
+        'idx_dereg_export_country',
+        false,
+      ],
+      [
+        { manufacturerModelCode: '2072716', cancelDateTo: '2020-12-31' },
+        'idx_dereg_mfr_mdl_code',
+        false,
+      ],
+      [
+        { serialNumber: '172S9001', cancelDateFrom: '2019-01-01' },
+        'idx_dereg_serial_nocase',
+        false,
+      ],
+    ] as const) {
+      issued.length = 0;
+      const page = await search(filters);
+      expect(page.totalCount, JSON.stringify(filters)).toBeGreaterThan(0);
+      // A count, the page of keys in result order, then those rows with their reference names.
+      const [count, keys, rowsRead, ...rest] = issued;
+      expect(rest).toEqual([]);
+      if (!count || !keys || !rowsRead) throw new Error('expected three statements');
+      expect(count.sql).toMatch(/^SELECT count\(\*\)/);
+      for (const statement of [count, keys]) {
+        expect(plan(statement), `${JSON.stringify(filters)}\n${statement.sql}`).toContain(index);
+      }
+      if (ordered) expect(plan(keys), JSON.stringify(filters)).not.toContain('TEMP B-TREE');
+      expect(plan(rowsRead)).toContain('INTEGER PRIMARY KEY');
+      for (const statement of issued) expect(plan(statement)).not.toMatch(/SCAN d\b/);
     }
   });
 });

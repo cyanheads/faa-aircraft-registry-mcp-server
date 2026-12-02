@@ -8,6 +8,7 @@ import { getAircraftTypeTool } from './get-aircraft-type.tool.js';
 import { getRegistrationStatusTool } from './get-registration-status.tool.js';
 import { lookupRegistrationTool } from './lookup-registration.tool.js';
 import { searchAircraftTypesTool } from './search-aircraft-types.tool.js';
+import { searchCancellationsTool } from './search-cancellations.tool.js';
 import { searchRegistrationsTool } from './search-registrations.tool.js';
 
 export const allToolDefinitions = [
@@ -16,4 +17,5 @@ export const allToolDefinitions = [
   searchRegistrationsTool,
   searchAircraftTypesTool,
   getRegistrationStatusTool,
+  searchCancellationsTool,
 ];

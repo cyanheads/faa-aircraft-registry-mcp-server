@@ -272,6 +272,15 @@ const TYPE_RESERVATION: Readonly<Record<string, string>> = {
   CE: 'N-Number change expired',
 };
 
+/**
+ * Every aircraft type code with its label, in code order (`1 Glider, …, O Other`).
+ * Input descriptions and error text interpolate this so they cannot drift from
+ * the decoder.
+ */
+export const AIRCRAFT_TYPE_CODE_LIST = Object.entries(TYPE_AIRCRAFT)
+  .map(([code, label]) => `${code} ${label}`)
+  .join(', ');
+
 export const decodeTypeRegistrant = (c?: string | null) => decode(TYPE_REGISTRANT, c);
 export const decodeTypeAircraft = (c?: string | null) => decode(TYPE_AIRCRAFT, c);
 export const decodeTypeEngine = (c?: string | null) => decode(TYPE_ENGINE, c);

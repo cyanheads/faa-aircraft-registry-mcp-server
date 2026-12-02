@@ -2,9 +2,10 @@
  * @fileoverview Shared Zod schemas and markdown renderers for the FAA registry
  * tools. The full registration-record schema and its `format()` text are reused
  * by `faa_lookup_registration` and the `faa://registration/{nNumber}` resource,
- * so they live here as one source of truth. Coded fields surface BOTH the raw
- * code and the decoded label; permissible fields are optional and rendered as
- * absent rather than fabricated.
+ * so they live here as one source of truth, as does the cancellation row shared
+ * by `faa_get_registration_status` and `faa_search_cancellations`. Coded fields
+ * surface BOTH the raw code and the decoded label; permissible fields are
+ * optional and rendered as absent rather than fabricated.
  * @module mcp-server/tools/definitions/_schemas
  */
 
@@ -21,6 +22,22 @@ export const codedValueSchema = z
       .describe('The decoded human-readable label; omitted when the code is unrecognized.'),
   })
   .describe('A coded field surfaced as both its raw FAA code and the decoded label.');
+
+/**
+ * One DEREG cancellation row, as `faa_get_registration_status` lists it under
+ * `cancellations` and `faa_search_cancellations` extends it with the row's mark.
+ */
+export const cancellationSchema = z
+  .object({
+    cancelDate: z.string().optional().describe('Cancellation date, YYYY-MM-DD.'),
+    serialNumber: z.string().optional().describe('Manufacturer serial number.'),
+    manufacturerModelCode: z.string().optional().describe('FAA manufacturer/model/series code.'),
+    make: z.string().optional().describe('Aircraft manufacturer name.'),
+    model: z.string().optional().describe('Aircraft model name.'),
+    exportCountry: z.string().optional().describe('FAA export destination country.'),
+    status: codedValueSchema.optional().describe('Status recorded on the cancellation row.'),
+  })
+  .describe('One cancellation record for this N-number.');
 
 /** Owner / registrant block — only present when owner-PII redaction is off. */
 export const ownerDetailSchema = z
@@ -77,6 +94,12 @@ export const registrationRecordSchema = z.object({
     .optional()
     .describe('Year the aircraft was manufactured; often blank (permissible field).'),
   region: codedValueSchema.optional().describe("Registrant's FAA region as code + label."),
+  state: z
+    .string()
+    .optional()
+    .describe(
+      "Registrant's state or territory abbreviation, as search summaries return it. Present in both redaction modes whenever the FAA stored one.",
+    ),
   lastActionDate: z
     .string()
     .optional()
@@ -131,12 +154,17 @@ export type RegistrationRecordOutput = z.infer<typeof registrationRecordSchema>;
 /** A coded value as it appears in tool output (Zod-inferred, exactOptional-friendly). */
 export type CodedValueOutput = { code: string; label?: string | undefined };
 
-/** Render a coded value as `Label (CODE)` or just the code when undecoded. */
+/** A coded value's markdown text: `Label (CODE)`, or just the code when undecoded. */
+export function codedText(value: CodedValueOutput): string {
+  return value.label
+    ? `${escapeMarkdownInline(value.label)} (${escapeMarkdownInline(value.code)})`
+    : escapeMarkdownInline(value.code);
+}
+
+/** Render a coded value as a `**Label:** Label (CODE)` line. */
 export function renderCoded(label: string, value?: CodedValueOutput): string | undefined {
   if (!value) return;
-  return value.label
-    ? `**${label}:** ${escapeMarkdownInline(value.label)} (${escapeMarkdownInline(value.code)})`
-    : `**${label}:** ${escapeMarkdownInline(value.code)}`;
+  return `**${label}:** ${codedText(value)}`;
 }
 
 /**
@@ -175,6 +203,7 @@ export function formatRegistrationRecord(r: RegistrationRecordOutput): string {
   for (const operation of r.approvedOperations ?? [])
     push(renderCoded('Approved operation', operation));
   push(renderCoded('Region', r.region));
+  if (r.state) push(`**Registrant state:** ${escapeMarkdownInline(r.state)}`);
   if (r.serialNumber) push(`**Serial number:** ${escapeMarkdownInline(r.serialNumber)}`);
   if (r.manufacturerModelCode)
     push(`**Mfr/model code:** ${escapeMarkdownInline(r.manufacturerModelCode)}`);

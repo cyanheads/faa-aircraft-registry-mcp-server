@@ -38,9 +38,12 @@ import { cleanField, normalizeNNumber, parseFaaDate, parseIntField } from './nor
 import {
   AIRCRAFT_REF_FTS,
   AIRCRAFT_REF_TABLE,
+  addCancellationSearchIndexes,
   DEREG_TABLE,
+  dropCancellationSearchIndexes,
   ENGINE_REF_TABLE,
   REGISTRATION_TABLE,
+  REGISTRY_CLASSIFICATION_TABLE,
   REGISTRY_GENERATION_TABLE,
   RESERVED_TABLE,
 } from './schema.js';
@@ -53,6 +56,13 @@ const MASTER_PARTS = [
 ] as const;
 /** Rows per yielded mirror page — bounds the per-transaction batch. */
 const PAGE_SIZE = 5000;
+/**
+ * The rule set registrant classification applies, written to the classification
+ * record with each rebuild. Bump it with any change to what classification
+ * withholds or publishes: an index whose record names another rule withholds
+ * builder-certification 1/2 names and models until this release rebuilds it.
+ */
+export const CLASSIFICATION_RULE = 3;
 
 /** Reject incomplete snapshot layouts from directory metadata before any database writes. */
 function validateArchiveManifest(archive: ZipArchive): readonly [string, ...string[]] {
@@ -87,6 +97,8 @@ interface AircraftRef {
   manufacturerMatch?: 'owner' | 'organization';
   mfr: string | undefined;
   model: string | undefined;
+  /** A registrant, co-owner or DEREG name on the code has every core word in the model. */
+  modelNamesRegistrant?: true;
 }
 
 type WriteBatch = (write: () => void) => void;
@@ -185,6 +197,7 @@ function wipeTables(
         loading = 1, data_as_of = excluded.data_as_of
     `)
       .run(lease.owner, lease.generation, dataAsOf ?? null);
+    dropCancellationSearchIndexes(handle);
     for (const table of [
       REGISTRATION_TABLE,
       AIRCRAFT_REF_TABLE,
@@ -300,7 +313,7 @@ function ingestDereg(
     const nNumber = normalizeNNumber(nRaw ?? '');
     const code = cleanField(pick(row, 'MFR-MDL-CODE', 'MFR MDL CODE'));
     const ref = code ? aircraftRefs.get(code) : undefined;
-    if (ref) classifyManufacturer(ref, row, false);
+    if (ref) classifyRegistrantNames(ref, row, false);
     insert.run(
       nNumber,
       cleanField(pick(row, 'SERIAL-NUMBER', 'SERIAL NUMBER')) ?? null,
@@ -402,15 +415,19 @@ const ORGANIZATION_TYPES = new Set(['3', '5', '7', '8']);
  */
 const CONTAINMENT_TYPES = new Set(['1', '2', '4', '9']);
 const NAME_SUFFIXES = new Set(['JR', 'SR', 'II', 'III', 'IV']);
+/** Last words that make a name a company's. */
+const COMPANY_SUFFIXES = new Set(['INC', 'CO', 'CORP', 'LLC', 'LTD', 'COMPANY', 'CORPORATION']);
 const INITIAL = /^[A-Z]$/;
 
 /**
  * A name reduced to the words classification compares: uppercase, split on every
  * run of characters other than A–Z and 0–9, as a set. `core` drops single-letter
  * initials and generational suffixes. Keys join the sorted distinct words, so two
- * names with the same set have the same key.
+ * names with the same set have the same key. `company` is whether the last word
+ * as written is a company suffix.
  */
 interface NameWords {
+  company: boolean;
   core: readonly string[];
   coreKey: string;
   key: string;
@@ -420,10 +437,20 @@ type BuilderParts = readonly [NameWords, ...NameWords[]];
 
 function nameWords(name: string | undefined): NameWords | undefined {
   if (!name) return;
-  const words = [...new Set(name.toUpperCase().split(/[^A-Z0-9]+/))].filter(Boolean).sort();
-  if (words.length === 0) return;
+  const written = name
+    .toUpperCase()
+    .split(/[^A-Z0-9]+/)
+    .filter(Boolean);
+  const last = written.at(-1);
+  if (last === undefined) return;
+  const words = [...new Set(written)].sort();
   const core = words.filter((word) => !INITIAL.test(word) && !NAME_SUFFIXES.has(word));
-  return { key: words.join(' '), core, coreKey: core.join(' ') };
+  return {
+    key: words.join(' '),
+    core,
+    coreKey: core.join(' '),
+    company: COMPANY_SUFFIXES.has(last),
+  };
 }
 
 /** The whole builder name, then each part around `/`, `&` or `+` when it names several. */
@@ -458,36 +485,106 @@ function namesPerson(
 }
 
 /**
- * Record only the evidence outcome for a non-type-certificated code: `owner` when
- * a registrant or co-owner name on a row for the code names the same person as
- * the builder, and `organization` (which wins permanently) when a MASTER
- * organization registrant has the same words as the whole builder name. The
- * builder's words are derived per row rather than kept on every reference: held
- * for the whole rebuild, they grow the heap each batch-boundary collection walks.
+ * Classify a non-type-certificated code against the names on one MASTER or DEREG
+ * row that references it: its builder name, then its model. Only a MASTER row
+ * carries a registrant type.
  */
-function classifyManufacturer(ref: AircraftRef, row: CsvRow, master: boolean): void {
+function classifyRegistrantNames(ref: AircraftRef, row: CsvRow, master: boolean): void {
   if (ref.builderCertCode !== '1' && ref.builderCertCode !== '2') return;
-  if (ref.manufacturerMatch === 'organization') return;
   const type = master ? cleanField(pick(row, 'TYPE REGISTRANT', 'TYPE-REGISTRANT')) : undefined;
+  classifyManufacturer(ref, row, master, type);
+  classifyModel(ref, row, master, type);
+}
+
+/**
+ * Record only the evidence outcome for a builder name: `owner` when a registrant
+ * or co-owner name on a row for the code names the same person as the builder,
+ * and `organization` (which wins permanently) when a MASTER organization
+ * registrant has the same words as the whole builder name. A name with no
+ * registrant type (a DEREG registrant, any co-owner) matches a builder part only
+ * with the same words, so on a company builder name it can only name a company:
+ * it counts only against the parts of a company builder name that are not
+ * company names themselves. The builder's words are derived per row rather than
+ * kept on every reference: held for the whole rebuild, they grow the heap each
+ * batch-boundary collection walks.
+ */
+function classifyManufacturer(
+  ref: AircraftRef,
+  row: CsvRow,
+  master: boolean,
+  type: string | undefined,
+): void {
+  if (ref.manufacturerMatch === 'organization') return;
   const organization = type !== undefined && ORGANIZATION_TYPES.has(type);
   if (ref.manufacturerMatch === 'owner' && !organization) return;
   const parts = builderNameParts(ref.mfr);
   if (!parts) return;
+  const untypedParts = parts[0].company ? parts.filter((part) => !part.company) : parts;
   if (organization) {
     if (nameWords(row.NAME)?.key === parts[0].key) {
       ref.manufacturerMatch = 'organization';
       return;
     }
-  } else if (namesPerson(parts, row.NAME, type !== undefined && CONTAINMENT_TYPES.has(type))) {
+  } else if (
+    namesPerson(
+      master ? parts : untypedParts,
+      row.NAME,
+      type !== undefined && CONTAINMENT_TYPES.has(type),
+    )
+  ) {
     ref.manufacturerMatch = 'owner';
     return;
   }
   if (
     ref.manufacturerMatch !== 'owner' &&
-    OTHER_NAME_HEADERS.some((headers) => namesPerson(parts, pick(row, ...headers), false))
+    OTHER_NAME_HEADERS.some((headers) => namesPerson(untypedParts, pick(row, ...headers), false))
   ) {
     ref.manufacturerMatch = 'owner';
   }
+}
+
+/**
+ * Record whether the model names a person on the row: a co-owner, the DEREG
+ * registrant, or a MASTER registrant of a type that may name a person (individual,
+ * partnership, co-owned). It does when the model holds every core word of that
+ * name and the name has two or more. The model's words are derived per row, as
+ * the builder's are.
+ */
+function classifyModel(
+  ref: AircraftRef,
+  row: CsvRow,
+  master: boolean,
+  type: string | undefined,
+): void {
+  if (ref.modelNamesRegistrant) return;
+  const model = nameWords(ref.model);
+  if (!model) return;
+  const registrant = !master || (type !== undefined && CONTAINMENT_TYPES.has(type));
+  const names = OTHER_NAME_HEADERS.map((headers) => pick(row, ...headers));
+  if (registrant) names.push(row.NAME);
+  const named = names.some((name) => {
+    const person = nameWords(name);
+    return (
+      person !== undefined &&
+      person.core.length >= 2 &&
+      person.core.every((word) => model.core.includes(word))
+    );
+  });
+  if (named) ref.modelNamesRegistrant = true;
+}
+
+/**
+ * Whether a builder-certification 1/2 model is withheld: it names a registrant
+ * ({@link classifyModel}), or the builder name is withheld and the model shares a
+ * core word with it. A company builder name the company rule publishes is never
+ * withheld, so its product models stay public.
+ */
+function modelWithheld(ref: AircraftRef): boolean {
+  if (ref.builderCertCode !== '1' && ref.builderCertCode !== '2') return false;
+  if (ref.modelNamesRegistrant) return true;
+  if (ref.manufacturerMatch !== 'owner') return false;
+  const builder = nameWords(ref.mfr)?.core ?? [];
+  return nameWords(ref.model)?.core.some((word) => builder.includes(word)) ?? false;
 }
 
 /** Collect the 1–5 OTHER NAMES columns into a JSON array string (or null). */
@@ -513,7 +610,7 @@ function masterRowToRecord(
   const mfrMdlCode = cleanField(pick(row, 'MFR MDL CODE', 'MFR-MDL-CODE'));
   const engMfrMdlCode = cleanField(pick(row, 'ENG MFR MDL', 'ENG-MFR-MDL', 'ENG MFR MDL CODE'));
   const aircraftRef = mfrMdlCode ? aircraftRefs.get(mfrMdlCode) : undefined;
-  if (aircraftRef) classifyManufacturer(aircraftRef, row, true);
+  if (aircraftRef) classifyRegistrantNames(aircraftRef, row, true);
   const engineRef = engMfrMdlCode ? engineRefs.get(engMfrMdlCode) : undefined;
 
   const cert = splitCertification(pick(row, 'CERTIFICATION', 'CERT'));
@@ -600,8 +697,10 @@ function* masterSources(archive: ZipArchive, names: readonly string[]): Generato
 
 /**
  * Build the FAA registry ingester. The returned generator wipes the tables, loads
- * the reference + status files, then streams pre-joined `registration` pages from
- * the MASTER file(s). It closes over a `getHandle` accessor so it can populate the
+ * the reference + status files, streams pre-joined `registration` pages from the
+ * MASTER file(s), then writes builder-name and model classification and the
+ * classification record naming {@link CLASSIFICATION_RULE} and the lease
+ * generation. It closes over a `getHandle` accessor so it can populate the
  * auxiliary tables (which the framework's `query()` does not manage).
  *
  * @param getHandle - Accessor for the mirror's opened raw SQLite handle.
@@ -638,6 +737,7 @@ export function createFaaIngester(
       archive.readEntry('DEREG.txt'),
       aircraftRefs,
     );
+    writeBatch(() => addCancellationSearchIndexes(handle));
     logger.info(`Ingested ${deregCount} deregistered rows`);
 
     const reservedCount = ingestReserved(handle, writeBatch, archive.readEntry('RESERVED.txt'));
@@ -671,7 +771,7 @@ export function createFaaIngester(
     }
 
     const classify = handle.prepare(
-      `UPDATE ${AIRCRAFT_REF_TABLE} SET manufacturer_redacted = ? WHERE code = ?`,
+      `UPDATE ${AIRCRAFT_REF_TABLE} SET manufacturer_redacted = ?, model_redacted = ? WHERE code = ?`,
     );
     ingestBatched(writeBatch, aircraftRefs, ([code, ref]) => {
       if (
@@ -679,8 +779,19 @@ export function createFaaIngester(
         ref.builderCertCode === '1' ||
         ref.builderCertCode === '2'
       ) {
-        classify.run(ref.manufacturerMatch === 'owner' ? 1 : 0, code);
+        classify.run(ref.manufacturerMatch === 'owner' ? 1 : 0, modelWithheld(ref) ? 1 : 0, code);
       }
+    });
+    // Only after every classification write: the record vouches for this
+    // generation's classification, and readers see it once the terminal commit
+    // publishes the generation.
+    writeBatch(() => {
+      handle
+        .prepare(`
+          INSERT INTO ${REGISTRY_CLASSIFICATION_TABLE} (id, rule, generation) VALUES (1, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET rule = excluded.rule, generation = excluded.generation
+        `)
+        .run(CLASSIFICATION_RULE, lease.generation);
     });
     logger.info(
       `FAA registration ingest complete: ${totalRecords} records across ${masterParts.length} MASTER part(s)`,

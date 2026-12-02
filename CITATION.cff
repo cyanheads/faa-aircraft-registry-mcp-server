@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: faa-aircraft-registry-mcp-server
-abstract: "Decode N-numbers to aircraft, engine, status, and owner, and search the US civil aircraft registry (FAA Releasable Aircraft Database) by owner, type, or state — offline and keyless over an embedded SQLite + FTS5 mirror, with fail-safe owner-PII redaction."
+abstract: "Decode N-numbers to aircraft, engine, status, and owner, and search the US civil aircraft registry (FAA Releasable Aircraft Database) by owner, type, or state and its cancellation records by serial, model code, export country, or date — offline and keyless over an embedded SQLite + FTS5 mirror, with fail-safe owner-PII redaction."
 type: software
 authors:
   - family-names: Hand

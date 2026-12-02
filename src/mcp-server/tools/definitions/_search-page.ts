@@ -1,5 +1,8 @@
 /**
- * @fileoverview Search limit validation and pagination disclosures.
+ * @fileoverview Search limit validation and pagination disclosures. The limit
+ * schema and the clamp follow FAA_CLAMP_LIMITS, read on first use rather than at
+ * import, so a malformed value fails in `setup()` behind the startup banner.
+ * @module mcp-server/tools/definitions/_search-page
  */
 
 import { type Context, z } from '@cyanheads/mcp-ts-core';
@@ -9,28 +12,42 @@ import { enrichSnapshot, snapshotEnrichment } from './_response-metadata.js';
 
 const PAGE_LIMIT = 200;
 const DEFAULT_LIMIT = 25;
-const clampLimits = getServerConfig().clampLimits;
 
-/** Keep Zod's integer check from advertising a safe-integer ceiling in clamp mode. */
-export const searchLimitSchema = clampLimits
-  ? z
-      .number()
-      .min(1)
-      .refine(Number.isInteger)
-      .default(DEFAULT_LIMIT)
-      .meta({ type: 'integer' })
-      .describe(
-        `Requested page size (positive integer, default ${DEFAULT_LIMIT}); requests above ${PAGE_LIMIT} are clamped.`,
-      )
-  : z
-      .number()
-      .int()
-      .min(1)
-      .max(PAGE_LIMIT)
-      .default(DEFAULT_LIMIT)
-      .describe(`Page size from 1 to ${PAGE_LIMIT} (default ${DEFAULT_LIMIT}).`);
+/** Clamp mode: keep Zod's integer check from advertising a safe-integer ceiling. */
+const clampedLimitSchema = z
+  .number()
+  .min(1)
+  .refine(Number.isInteger)
+  .default(DEFAULT_LIMIT)
+  .meta({ type: 'integer' })
+  .describe(
+    `Requested page size (positive integer, default ${DEFAULT_LIMIT}); requests above ${PAGE_LIMIT} are clamped.`,
+  );
 
-type SearchToolName = 'faa_search_registrations' | 'faa_search_aircraft_types';
+/** Strict mode: the schema rejects a limit above the page ceiling. */
+const strictLimitSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(PAGE_LIMIT)
+  .default(DEFAULT_LIMIT)
+  .describe(`Page size from 1 to ${PAGE_LIMIT} (default ${DEFAULT_LIMIT}).`);
+
+/**
+ * The page-size input for the configured FAA_CLAMP_LIMITS mode. Search tools
+ * return it from a getter on their input shape, which Zod resolves on the first
+ * shape read and then fixes, so importing a definition never reads the config.
+ * `tool()`'s definition-time JSON Schema scan discards a config error, which
+ * `setup()` then raises on its own read.
+ */
+export function searchLimitSchema() {
+  return getServerConfig().clampLimits ? clampedLimitSchema : strictLimitSchema;
+}
+
+type SearchToolName =
+  | 'faa_search_registrations'
+  | 'faa_search_aircraft_types'
+  | 'faa_search_cancellations';
 const clampedLimits = createCounter(
   'faa.search.limit.clamped',
   'Search requests with a clamped page limit.',
@@ -38,13 +55,13 @@ const clampedLimits = createCounter(
 
 /** Apply the advertised policy before querying and record each clamp once. */
 export function applySearchLimit(ctx: Context, tool: SearchToolName, requested: number) {
-  if (!clampLimits || requested <= PAGE_LIMIT) return { limit: requested };
+  if (!getServerConfig().clampLimits || requested <= PAGE_LIMIT) return { limit: requested };
   ctx.log.info('Clamped FAA search page limit', { requested, applied: PAGE_LIMIT });
   clampedLimits.add(1, { tool });
   return { limit: PAGE_LIMIT, notice: `Requested limit ${requested}; applied ${PAGE_LIMIT}.` };
 }
 
-/** Metadata shared by the two search responses. */
+/** Metadata shared by the search responses. */
 export const searchEnrichment = {
   ...snapshotEnrichment,
   totalCount: z.number().describe('Total matches across all pages. Always present.'),

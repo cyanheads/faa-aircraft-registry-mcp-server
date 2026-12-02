@@ -126,7 +126,7 @@ ENV NODE_ENV=production
 # OCI image metadata (https://github.com/opencontainers/image-spec/blob/main/annotations.md)
 ARG APP_VERSION
 LABEL org.opencontainers.image.title="faa-aircraft-registry-mcp-server"
-LABEL org.opencontainers.image.description="Decode N-numbers to aircraft, engine, status, and owner; search the US civil aircraft registry by owner, type, or state; resolve active/deregistered/reserved status — offline via MCP. STDIO or Streamable HTTP."
+LABEL org.opencontainers.image.description="Decode N-numbers to aircraft, engine, status, and owner; search the US civil aircraft registry by owner, type, or state; search cancellations by serial, model code, export country, or date; resolve active/deregistered/reserved status — offline via MCP. STDIO or Streamable HTTP."
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.version="${APP_VERSION}"
 LABEL org.opencontainers.image.source="https://github.com/cyanheads/faa-aircraft-registry-mcp-server"

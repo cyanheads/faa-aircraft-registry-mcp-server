@@ -11,8 +11,13 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
-import { registrationStoreSpec } from '@/services/registry/schema.js';
+import { type SqliteHandle, sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
+import { CLASSIFICATION_RULE } from '@/services/registry/ingest.js';
+import {
+  REGISTRY_CLASSIFICATION_TABLE,
+  REGISTRY_GENERATION_TABLE,
+  registrationStoreSpec,
+} from '@/services/registry/schema.js';
 
 /** Create a temp DB path under the OS temp dir (unique per call). */
 export function tempDbPath(): string {
@@ -382,8 +387,41 @@ export async function buildFixtureDb(path: string): Promise<void> {
         null,
       );
 
-    // These synthetic aircraft reference names are public in the complete fixture.
-    handle.exec('UPDATE aircraft_ref SET manufacturer_redacted = 0');
+    // These synthetic aircraft reference names and models are public in the complete fixture.
+    handle.exec('UPDATE aircraft_ref SET manufacturer_redacted = 0, model_redacted = 0');
+
+    /**
+     * Cancellation-search rows, in this insertion (ingestion) order. Serial
+     * 172S9001 is one airframe under four marks: 2072714 exported to CANADA,
+     * 2072715 (same five-character manufacturer + model, another series, FAA
+     * blank year 0), an undated row under 2072799 (no reference row, so no
+     * make/model), and 1500021, a different builder's code. SPX-1 sits on
+     * 1234567; a test that needs its builder name withheld marks that code
+     * itself, since every fixture name is public here. 619DR–621DR share 2020-01-01 and
+     * 620DR holds two rows that tie on N-number and date; 621DR's owner lives in
+     * CANADA but it records no export country; 622DR is an undated CANADA export.
+     * Every row carries owner name and address PII that must never surface.
+     */
+    const owner = (name: string, country = 'US') =>
+      `'DEREG OWNER ${name}', '9 PRIVATE LANE', 'UNIT 4', 'PRIVATE CITY', 'OR', '97001', '10 PHYSICAL LANE', NULL, 'PRIVATE CITY', 'OR', '97001', 'PRIVATE COUNTY', '${country}'`;
+    handle.exec(`
+      INSERT INTO dereg (
+        n_number, serial_number, mfr_mdl_code, status_code, cancel_date, mode_s_code_hex,
+        export_country, year_mfr, owner_name, street, street2, city, state, zip,
+        physical_address, physical_address2, physical_city, physical_state,
+        physical_zip, physical_county, physical_country
+      ) VALUES
+        ('610DR', '172S9001', '2072714', 'V', '2019-03-04', 'A80B1C', 'CANADA', 2001, ${owner('ONE')}),
+        ('611DR', '172S9001', '2072715', '16', '2022-07-15', 'A81D2E', NULL, 0, ${owner('TWO')}),
+        ('612DR', '172S9001', '2072799', '29', NULL, 'A82F30', NULL, NULL, ${owner('THREE')}),
+        ('613DR', '172S9001', '1500021', 'A', '2018-01-01', 'A84142', 'CHINA PEOPLES REP', 1990, ${owner('FOUR')}),
+        ('614DR', 'SPX-1', '1234567', 'V', '2017-05-05', 'A85354', 'KOREA REP OF (S)', 2010, ${owner('FIVE')}),
+        ('620DR', 'TIE-1', '2072716', 'V', '2020-01-01', 'A86566', 'CANADA', 2005, ${owner('SIX')}),
+        ('620DR', 'TIE-2', '2072716', 'V', '2020-01-01', 'A86566', 'CANADA', 2005, ${owner('SIX')}),
+        ('619DR', 'TIE-3', '2072716', 'V', '2020-01-01', 'A87778', 'CANADA', 2006, ${owner('SEVEN')}),
+        ('621DR', 'TIE-4', '2072716', '16', '2020-01-01', 'A8898A', NULL, 2007, ${owner('EIGHT', 'CANADA')}),
+        ('622DR', 'UNDATED-1', '2072716', '29', NULL, 'A89B9C', 'CANADA', NULL, ${owner('NINE')});
+    `);
 
     // Mark the mirror complete so ready() is true (total = registration row count).
     handle
@@ -396,4 +434,23 @@ export async function buildFixtureDb(path: string): Promise<void> {
   });
 
   await store.close();
+}
+
+/**
+ * Mark an index's stored classification as this release's, for the generation it
+ * serves: a published generation marker (kept when one exists) and a matching
+ * classification record. Pass `rule` to record another rule instead.
+ */
+export function markClassificationCurrent(handle: SqliteHandle, rule = CLASSIFICATION_RULE): void {
+  handle.exec(`
+    INSERT INTO ${REGISTRY_GENERATION_TABLE} (id, owner, generation, loading)
+    VALUES (1, 'fixture', 1, 0) ON CONFLICT(id) DO NOTHING;
+  `);
+  handle
+    .prepare(
+      `INSERT INTO ${REGISTRY_CLASSIFICATION_TABLE} (id, rule, generation)
+       SELECT 1, ?, generation FROM ${REGISTRY_GENERATION_TABLE} WHERE id = 1
+       ON CONFLICT(id) DO UPDATE SET rule = excluded.rule, generation = excluded.generation`,
+    )
+    .run(rule);
 }

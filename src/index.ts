@@ -17,8 +17,6 @@ import { allResourceDefinitions } from './mcp-server/resources/definitions/index
 import { allToolDefinitions } from './mcp-server/tools/definitions/index.js';
 import { initRegistryService } from './services/registry/registry-service.js';
 
-const serverConfig = getServerConfig();
-
 await createApp({
   name: 'faa-aircraft-registry-mcp-server',
   title: 'faa-aircraft-registry-mcp-server',
@@ -32,8 +30,10 @@ await createApp({
    * still wins when it carries a meaningful value.
    */
   sessionMode: 'stateless',
+  // Opt-in usage reports: nothing is sent unless the user sets MCP_USAGE_REPORTING=true.
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   instructions:
-    'Look up the offline US civil aircraft registry. Use faa_lookup_registration for an active N-number, or faa_get_registration_status for its current state and cancellation history. Find registrations by make/model token prefixes, exact manufacturer/model code, engine code, or serial number, state, aircraft type, airworthiness class, manufacture-year range, or Mode S. Discover manufacturer/model codes with faa_search_aircraft_types and get their specs with faa_get_aircraft_type. Coded fields include the raw FAA code and any known label. By default, owner details and builder names matching a current or former registrant are withheld, and owner-name search is disabled. The operator must initialize the registry mirror before queries can succeed.',
+    'Look up the offline US civil aircraft registry. Use faa_lookup_registration for an active N-number, or faa_get_registration_status for its current state and cancellation history. Find registrations by make/model token prefixes, exact manufacturer/model code, engine code, or serial number, state, aircraft type, airworthiness class, manufacture-year range, or Mode S. Find cancellations by serial number, manufacturer/model code, export country, or cancel date with faa_search_cancellations. Discover manufacturer/model codes with faa_search_aircraft_types and get their specs with faa_get_aircraft_type. Coded fields include the raw FAA code and any known label. By default, owner details, builder names matching the personal name of a current or former registrant, and models naming one are withheld, and owner-name search is disabled. The operator must initialize the registry mirror before queries can succeed.',
   landing: {
     requireAuth: false,
     tagline:
@@ -54,6 +54,8 @@ await createApp({
   },
 
   async setup(core) {
+    // First read of the server config: a malformed value fails behind the startup banner.
+    const serverConfig = getServerConfig();
     initRegistryService({
       redactOwnerPii: serverConfig.redactOwnerPii,
       mirrorPath: serverConfig.mirrorPath,

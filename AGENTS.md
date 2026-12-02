@@ -2,7 +2,7 @@
 
 **Server:** faa-aircraft-registry-mcp-server
 **Version:** 0.2.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.25`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0 (protocol revisions 2026-07-28 and 2025-*)
 **Zod:** ^4.6.7
@@ -17,7 +17,7 @@ An offline lookup server for the US civil aircraft registry. It indexes the FAA'
 
 **Server-as-source.** The mirror is the source of truth at runtime; there is no upstream API to retry. The index is built out-of-band by `mirror:init` (never on startup) and refreshed daily; a cold (never-initialized) index is a hard `ServiceUnavailable`, not a silent empty result. See the `api-mirror` skill for the MirrorService model.
 
-**Owner-PII redaction is a first-class, fail-safe feature.** `FAA_REDACT_OWNER_PII` defaults to redacted; unset/empty/malformed resolves to redacted. Owner name/address are dropped from output AND owner-name search is disabled. Ingest classifies manufacturer names against registrant identities; `registry-search` excludes hidden manufacturers from matching, counts, and ordering, and `registry-service` withholds them and repeated kit-manufacturer aliases from output. Legacy unclassified non-type-certificated manufacturers fail closed until refresh. Preserve both the matching and output gates.
+**Owner-PII redaction is a first-class, fail-safe feature.** `FAA_REDACT_OWNER_PII` defaults to redacted; unset/empty/malformed resolves to redacted. Owner name/address are dropped from output AND owner-name search is disabled. Ingest classifies builder-certification 1/2 manufacturer names and models against registrant identities, then writes the classification record (`CLASSIFICATION_RULE` and the lease generation); `registry-search` excludes hidden manufacturers and models from matching, counts, and ordering, and `registry-service` withholds them and repeated kit-manufacturer and kit-model aliases from output. Builder-certification 1/2 names and models fail closed unless `registry_classification` names `CLASSIFICATION_RULE` and the served generation; bump the rule with any classification change. `faa_search_cancellations` shares the status history's row projection (`cancellationColumns`), so every gate applies to both, and no DEREG owner or address column is selected or matched. Preserve both the matching and output gates.
 
 **Reads and rebuilds share a generation contract.** `registry-snapshot` checks readiness, source date, and query data in one SQLite read transaction. `registry-mirror` carries the framework sync lease into raw ingest writes; the generation stays loading from the table wipe until the fenced terminal sync commit. Stop older writers before upgrading a shared mirror. Never serve partial rebuilds or replace the FAA archive date with local completion time.
 
@@ -37,7 +37,7 @@ An offline lookup server for the US civil aircraft registry. It indexes the FAA'
 
 ## Patterns
 
-All five tools are read-only, `openWorldHint: false` (no live network), and declare typed error contracts. Definitions live in `src/mcp-server/tools/definitions/`; the shared registration record schema + `format()` live in `_schemas.ts` (reused by the lookup tool and the resource).
+All six tools are read-only, `openWorldHint: false` (no live network), and declare typed error contracts. Definitions live in `src/mcp-server/tools/definitions/`; the shared registration record schema + `format()` live in `_schemas.ts` (reused by the lookup tool and the resource), beside the cancellation row shared by the status and cancellation-search tools.
 
 ### Tool
 
@@ -53,7 +53,7 @@ export const lookupRegistrationTool = tool('faa_lookup_registration', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({
-    nNumber: z.string().min(1).describe('N-number to decode. Accepts "N12345" or "12345".'),
+    nNumber: z.string().min(1).describe('N-number to decode. Accepts "N12345", "N-12345" or "12345".'),
   }),
   output: registrationRecordSchema,
 
@@ -97,7 +97,7 @@ export const registrationResource = resource('faa://registration/{nNumber}', {
   mimeType: 'application/json',
   cacheHint: { ttlMs: 3_600_000, cacheScope: 'private' },
   params: z.object({
-    nNumber: z.string().min(1).describe('N-number. Accepts "N12345" or "12345".'),
+    nNumber: z.string().min(1).describe('N-number. Accepts "N12345", "N-12345" or "12345".'),
   }),
   output: registrationRecordSchema,
 
@@ -154,9 +154,9 @@ export function getServerConfig() {
 }
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`FAA_REDACT_OWNER_PII`) not the path (`redactOwnerPii`). Throws `ConfigurationError`, which the framework prints as a clean startup banner. The redaction flag is a privacy control: it must fail safe (default redacted) rather than throw or expose on a malformed value — hence the `preprocess` shim instead of a bare `.default()`.
+`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`FAA_REDACT_OWNER_PII`) not the path (`redactOwnerPii`). Throws `ConfigurationError`, which the framework prints as a clean startup banner when the call runs in `setup()`; a call at import exits on the raw stack instead. This server reads the config first in `setup()`, and the search tools take their `limit` schema from a shape getter (`searchLimitSchema()` in `_search-page.ts`), so importing a definition never reads it. The redaction flag is a privacy control: it must fail safe (default redacted) rather than throw or expose on a malformed value — hence the `preprocess` shim instead of a bare `.default()`.
 
-For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off` and rejects anything else, so `=false` actually disables.
+For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 
 ### Server identity and instructions
 
@@ -171,7 +171,8 @@ await createApp({
   instructions: 'Offline, keyless lookup of the US civil aircraft registry … The index must be built once via the mirror:init script before queries succeed.',
   sessionMode: 'stateless',
   async setup(core) {
-    initRegistryService({ /* redactOwnerPii, mirrorPath, databaseUrl */ });
+    const serverConfig = getServerConfig();     // first config read — a bad value fails behind the startup banner
+    initRegistryService({ /* redactOwnerPii, mirrorPath, databaseUrl from serverConfig */ });
     if (core.config.mcpTransportType === 'http') await scheduleDailyRefresh(); // daily mirror:refresh
   },
   teardown: teardownServer,                   // src/lifecycle.ts
@@ -209,7 +210,7 @@ This server is read-only over the local mirror and explicitly stateless: no `ctx
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it; this server's `invalid_n_number` and `invalid_code` entries carry it, since `registry-service` raises both. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it; this server's `invalid_n_number` and `invalid_code` entries carry it, since `registry-service` raises both. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -245,7 +246,7 @@ throw new Error('Item not found');           // → NotFound
 throw new Error('Invalid query format');     // → ValidationError
 
 // McpError — when no factory exists for the code
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 throw new McpError(JsonRpcErrorCode.DatabaseError, 'Connection failed', { pool: 'primary' });
 ```
 
@@ -264,22 +265,23 @@ src/
   services/
     registry/
       registry-service.ts               # lookup/status queries and domain mapping with output redaction
-      registry-search.ts                # SQL/FTS search, exact serial filter and manufacturer matching gate
+      registry-search.ts                # SQL/FTS search, cancellation search, exact serial filter, manufacturer and model matching gates
       registry-mirror.ts                # mirror construction and raw-writer lease binding
       registry-snapshot.ts              # transactional readiness, source date and query snapshot
       ingest.ts                         # sync ingester: download ZIP → parse MASTER (single or MASTER-1..9) + ACFTREF/ENGINE/DEREG/RESERVED → pre-join
       zip.ts  csv.ts                     # ZIP extraction + comma-delimited parsing
       decode.ts                         # static decode maps (status, type, region, category, …) applied at query time
-      normalize.ts                      # N-number normalizer (strip leading N, uppercase)
+      normalize.ts                      # N-number normalizer (strip leading N or N-, uppercase)
       mode-s.ts                         # Mode S (ICAO 24-bit) → N-number decoder
       schema.ts                         # sqliteMirrorStore column + FTS5 + index spec
       types.ts                          # domain types
   mcp-server/
     tools/definitions/
-      _schemas.ts                       # shared registration-record schema + format() (lookup tool + resource)
+      _schemas.ts                       # shared registration-record schema + format() (lookup tool + resource); cancellation row (status + cancellation search)
       lookup-registration.tool.ts       # the 80% tool
       get-registration-status.tool.ts   # cross-file status resolver (active/deregistered/reserved/unknown)
       search-registrations.tool.ts      # FTS5 search of active registrations
+      search-cancellations.tool.ts      # indexed search of DEREG cancellation rows by serial, code, export country, date
       search-aircraft-types.tool.ts     # FTS5 search of the aircraft reference table
       get-aircraft-type.tool.ts         # decode a 6–7-character mfr/model/series code
     resources/definitions/
@@ -368,7 +370,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `server.json`/`manifest.json` env-var parity (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -438,7 +440,7 @@ security: false                            # optional — true ONLY for a source
 ```ts
 // Framework — z is re-exported, no separate zod import needed
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { defineMirror, sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
 
 // Server's own code — via path alias
@@ -449,7 +451,7 @@ import { getRegistryService } from '@/services/registry/registry-service.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging; data access goes through `registry-service` (the mirror), never persistence directly

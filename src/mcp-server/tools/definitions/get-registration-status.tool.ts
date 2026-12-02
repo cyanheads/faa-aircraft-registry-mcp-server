@@ -19,24 +19,12 @@ import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getRegistryService } from '@/services/registry/registry-service.js';
 import { mirrorLoadingError } from '../../_mirror-errors.js';
 import { enrichSnapshot, snapshotEnrichment } from './_response-metadata.js';
-import { codedValueSchema, renderCoded } from './_schemas.js';
-
-const cancellationSchema = z
-  .object({
-    cancelDate: z.string().optional().describe('Cancellation date, YYYY-MM-DD.'),
-    serialNumber: z.string().optional().describe('Manufacturer serial number.'),
-    manufacturerModelCode: z.string().optional().describe('FAA manufacturer/model/series code.'),
-    make: z.string().optional().describe('Aircraft manufacturer name.'),
-    model: z.string().optional().describe('Aircraft model name.'),
-    exportCountry: z.string().optional().describe('FAA export destination country.'),
-    status: codedValueSchema.optional().describe('Status recorded on the cancellation row.'),
-  })
-  .describe('One cancellation record for this N-number.');
+import { cancellationSchema, codedValueSchema, renderCoded } from './_schemas.js';
 
 export const getRegistrationStatusTool = tool('faa_get_registration_status', {
   title: 'faa-aircraft-registry-mcp-server: get registration status',
   description:
-    'Resolve whether a US civil aircraft N-number is active, reserved, deregistered, or unknown. Includes available registration and airworthiness status and cancellation history for the number. A reassigned number can have cancellations for different aircraft. Accepts "N12345" or "12345".',
+    'Resolve whether a US civil aircraft N-number is active, reserved, deregistered, or unknown. Includes available registration and airworthiness status and cancellation history for the number. A reassigned number can have cancellations for different aircraft. Accepts "N12345", "N-12345" or "12345".',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({
@@ -44,7 +32,7 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
       .string()
       .min(1)
       .describe(
-        'US registration N-number to resolve. Accepts "N12345" or "12345" (leading N optional). Shape: 1–5 characters — a leading digit 1–9, then digits, optionally ending in 1–2 letters (I and O are unused).',
+        'US registration N-number to resolve. Accepts "N12345", "N-12345" or "12345": an optional leading N or N-, then 1–5 characters — a leading digit 1–9, then digits, optionally ending in 1–2 letters (I and O are unused).',
       ),
   }),
 
@@ -131,9 +119,9 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
       // Raised in registry-service's shared N-number gate, not in this handler.
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The input is not a structurally valid N-number (after the optional leading "N": 1–5 characters, a leading digit 1–9, then digits, optionally 1–2 trailing letters; I and O are unused).',
+      when: 'The input is not a structurally valid N-number (after an optional leading "N" or "N-": 1–5 characters, a leading digit 1–9, then digits, optionally 1–2 trailing letters; I and O are unused).',
       recovery:
-        'Supply a valid N-number such as "N172SP" or "N12345" (leading N optional), or use faa_search_registrations to find one by make/model, state, or Mode S code.',
+        'Supply a valid N-number such as "N172SP", "N-172SP" or "N12345" (leading N or N- optional), or use faa_search_registrations to find one by make/model, state, or Mode S code.',
     },
   ],
 

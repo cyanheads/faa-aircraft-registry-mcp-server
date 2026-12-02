@@ -11,8 +11,11 @@
  */
 
 import { type Mirror, sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { CLASSIFICATION_RULE } from '@/services/registry/ingest.js';
 import { createRegistryMirror } from '@/services/registry/registry-mirror.js';
+import { RegistryService } from '@/services/registry/registry-service.js';
 import { withRegistrySnapshot } from '@/services/registry/registry-snapshot.js';
 import { registrationStoreSpec } from '@/services/registry/schema.js';
 import { buildFixtureDb, tempDbPath } from '../fixtures/build-fixture-db.js';
@@ -122,6 +125,32 @@ describe('FAA mirror rebuild', () => {
     expect(row?.owner_name).toBe('FORMER OWNER');
     expect(row?.cancel_date).toBe('2020-06-15'); // FAA YYYYMMDD → ISO
   });
+
+  it('leaves the cancellation search indexes on dereg after an init and a refresh', async () => {
+    const handle = await mirror.raw();
+    const indexes = () =>
+      Object.fromEntries(
+        handle
+          .prepare<{ name: string; sql: string }>(
+            `SELECT name, sql FROM sqlite_master
+              WHERE type = 'index' AND tbl_name = 'dereg' AND name GLOB 'idx_dereg_*'
+              ORDER BY name`,
+          )
+          .all()
+          .map(({ name, sql }) => [name, sql.replace(/\s+/g, ' ').replace(/^.* ON dereg /, '')]),
+      );
+    const expected = {
+      idx_dereg_cancel_date: '(cancel_date DESC, n_number)',
+      idx_dereg_export_country: '(export_country COLLATE NOCASE, cancel_date DESC, n_number)',
+      idx_dereg_mfr_mdl_code: '(mfr_mdl_code, cancel_date DESC, n_number)',
+      idx_dereg_n_number: '(n_number)',
+      idx_dereg_serial_nocase: '(serial_number COLLATE NOCASE)',
+    };
+    expect(indexes()).toEqual(expected);
+    await mirror.runSync({ mode: 'refresh', signal: AbortSignal.timeout(60_000) });
+    expect(await count('dereg')).toBe(OVER_ONE_PAGE - 1);
+    expect(indexes()).toEqual(expected);
+  }, 60_000);
 });
 
 /** Run the real ingest generator against a private seeded store and synthetic ZIP. */
@@ -150,7 +179,7 @@ async function manifestProbe(
         ['registration', 4],
         ['aircraft_ref', 6],
         ['engine_ref', 1],
-        ['dereg', 1],
+        ['dereg', 11],
         ['reserved', 1],
       ] as const) {
         expect(handle.prepare<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n).toBe(
@@ -668,6 +697,422 @@ describe('index built before word-set classification', () => {
       }
     } finally {
       fetch.mockRestore();
+    }
+  });
+});
+
+/**
+ * Each rebuild records the rule it classified by and the generation it built.
+ * A release that predates the record rewrites the classification and the
+ * generation but leaves the record alone, so its rebuild is never trusted.
+ */
+describe('classification written by another release', () => {
+  const databaseUrl = 'https://example.invalid/registry.zip';
+  const ctx = createMockContext();
+  const zip = makeZip([
+    { name: 'ENGINE.txt', data: Buffer.from(engineTxt) },
+    { name: 'RESERVED.txt', data: Buffer.from(reservedTxt) },
+    {
+      name: 'ACFTREF.txt',
+      data: Buffer.from(
+        [
+          'CODE,MFR,MODEL,TYPE-ACFT,BUILD-CERT-IND',
+          '3240001,JOHN A SMITH,JS-1,4,1',
+          '3240002,PUBLIC KIT WORKS,PK-1,4,2',
+          '3240003,CERTIFIED MAKER,CM-1,4,0',
+        ].join('\n'),
+      ),
+    },
+    { name: 'DEREG.txt', data: Buffer.from('N-NUMBER\n') },
+    {
+      name: 'MASTER.txt',
+      data: Buffer.from(
+        [
+          'N-NUMBER,MFR MDL CODE,NAME,TYPE REGISTRANT',
+          '32401,3240001,SMITH JOHN A,1',
+          '32402,3240002,KIT OWNER,1',
+          '32403,3240003,CERT OWNER,1',
+        ].join('\n'),
+      ),
+    },
+  ]);
+  const manufacturers = (service: RegistryService) =>
+    Promise.all(
+      ['3240001', '3240002', '3240003'].map(
+        async (code) => (await service.getAircraftType(code, ctx))?.manufacturer,
+      ),
+    );
+  const openService = (mirrorPath: string, redactOwnerPii: boolean) =>
+    new RegistryService({ mirrorPath, databaseUrl, redactOwnerPii });
+
+  it('records the rule and the generation of every completed rebuild', async () => {
+    const mirror = createRegistryMirror({ mirrorPath: tempDbPath(), databaseUrl });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(zip));
+    const record = (handle: Awaited<ReturnType<Mirror['raw']>>) =>
+      handle
+        .prepare<{ rule: number; generation: number; served: number }>(
+          `SELECT c.rule, c.generation, g.generation AS served
+             FROM registry_classification AS c, registry_generation AS g`,
+        )
+        .get();
+    try {
+      await mirror.runSync({ mode: 'init' });
+      const handle = await mirror.raw();
+      const first = record(handle);
+      expect(first).toEqual({
+        rule: CLASSIFICATION_RULE,
+        generation: expect.any(Number),
+        served: expect.any(Number),
+      });
+      expect(first?.generation).toBe(first?.served);
+      await mirror.runSync({ mode: 'refresh' });
+      expect(record(handle)).toEqual({
+        rule: CLASSIFICATION_RULE,
+        generation: Number(first?.generation) + 1,
+        served: Number(first?.generation) + 1,
+      });
+    } finally {
+      fetch.mockRestore();
+      await mirror.close();
+    }
+  });
+
+  it('withholds builder-certification 1/2 names an older release classified until this release rebuilds', async () => {
+    const mirrorPath = tempDbPath();
+    const builder = createRegistryMirror({ mirrorPath, databaseUrl });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(zip));
+    const redacted = openService(mirrorPath, true);
+    const open = openService(mirrorPath, false);
+    try {
+      await builder.runSync({ mode: 'init' });
+      expect(await manufacturers(redacted)).toEqual([
+        undefined,
+        'PUBLIC KIT WORKS',
+        'CERTIFIED MAKER',
+      ]);
+      // An older release's refresh: it claims the lease, rewrites the generation
+      // marker and every classification flag, and never writes the record.
+      (await builder.raw()).exec(`
+        UPDATE mirror_sync_lease SET generation = generation + 1;
+        UPDATE registry_generation SET owner = 'older-release', generation = generation + 1;
+        UPDATE aircraft_ref SET manufacturer_redacted = 0;
+      `);
+      expect(await manufacturers(redacted)).toEqual([undefined, undefined, 'CERTIFIED MAKER']);
+      for (const makeModel of ['smith john', 'public kit works']) {
+        expect(
+          (await redacted.searchRegistrations({ makeModel, limit: 25, offset: 0 }, ctx)).totalCount,
+        ).toBe(0);
+      }
+      expect(await manufacturers(open)).toEqual([
+        'JOHN A SMITH',
+        'PUBLIC KIT WORKS',
+        'CERTIFIED MAKER',
+      ]);
+
+      await builder.runSync({ mode: 'refresh' });
+      expect(await manufacturers(redacted)).toEqual([
+        undefined,
+        'PUBLIC KIT WORKS',
+        'CERTIFIED MAKER',
+      ]);
+      expect(
+        (
+          await redacted.searchRegistrations(
+            { makeModel: 'public kit works', limit: 25, offset: 0 },
+            ctx,
+          )
+        ).items.map(({ nNumber, make }) => [nNumber, make]),
+      ).toEqual([['32402', 'PUBLIC KIT WORKS']]);
+    } finally {
+      fetch.mockRestore();
+      await Promise.all([
+        builder.close(),
+        redacted.mirrorInstance.close(),
+        open.mirrorInstance.close(),
+      ]);
+    }
+  });
+});
+
+/**
+ * Builder names whose last word marks a company. A DEREG or co-owner name has no
+ * registrant type, and it matches only with the same words, so a match on such a
+ * name is itself a company name; only a MASTER primary registrant outside the
+ * organization types still withholds it. Each ACFTREF code carries one case.
+ */
+describe('company builder names matched only by untyped names', () => {
+  const databaseUrl = 'https://example.invalid/registry.zip';
+  const ctx = createMockContext();
+  const acftref = [
+    'CODE,MFR,MODEL,TYPE-ACFT,BUILD-CERT-IND',
+    '3250001,CESSNA AIRCRAFT CO,162,4,2',
+    '3250002,SONEX LTD,WAIEX,4,1',
+    '3250003,EUROPA AVIATION INC,XS,4,1',
+    '3250004,SMITH AERO LLC,SA-1,4,1',
+    '3250005,ACME AERO INC,AA-1,4,1',
+    '3250006,JOHN SMITH,JS-6,4,1',
+    '3250007,OTHER WORKS,OW-7,4,1',
+    '3250008,PAT DOE/DOE AERO LLC,PD-8,4,1',
+    '3250009,KIM LEE/LEE AERO LLC,KL-9,4,1',
+  ];
+  const master = [
+    'N-NUMBER,MFR MDL CODE,NAME,OTHER NAMES(1),TYPE REGISTRANT',
+    '32501,3250001,LIGHT SPORT OWNER,,1',
+    '32502,3250002,UNRELATED PILOT,SONEX LTD,1',
+    '32504,3250004,SMITH AERO LLC,,1',
+    '32505,3250005,ACME AERO INC,,',
+    '32507,3250007,JOHN SMITH,,7',
+  ];
+  const dereg = [
+    'N-NUMBER,MFR-MDL-CODE,NAME,OTHER-NAMES(1)',
+    '42501,3250001,CESSNA AIRCRAFT CO,',
+    '42511,3250001,CESSNA AIRCRAFT CO,',
+    '42503,3250003,UNRELATED OWNER,EUROPA AVIATION INC',
+    '42506,3250006,SMITH JOHN,',
+    '42508,3250008,DOE PAT,',
+    '42509,3250009,LEE AERO LLC,',
+  ];
+  const mirrorPath = tempDbPath();
+  let flags: Map<string, number | null>;
+
+  beforeAll(async () => {
+    const mirror = createRegistryMirror({ mirrorPath, databaseUrl });
+    const zip = makeZip([
+      { name: 'ENGINE.txt', data: Buffer.from(engineTxt) },
+      { name: 'RESERVED.txt', data: Buffer.from(reservedTxt) },
+      { name: 'ACFTREF.txt', data: Buffer.from(acftref.join('\n')) },
+      { name: 'DEREG.txt', data: Buffer.from(dereg.join('\n')) },
+      { name: 'MASTER.txt', data: Buffer.from(master.join('\n')) },
+    ]);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(zip));
+    try {
+      await mirror.runSync({ mode: 'init' });
+      const rows = (await mirror.raw())
+        .prepare<{ code: string; manufacturer_redacted: number | null }>(
+          'SELECT code, manufacturer_redacted FROM aircraft_ref',
+        )
+        .all();
+      flags = new Map(rows.map((row) => [row.code, row.manufacturer_redacted]));
+    } finally {
+      fetch.mockRestore();
+      await mirror.close();
+    }
+  });
+
+  it.each([
+    ['3250001', 'a company name matched only by DEREG registrants'],
+    ['3250002', 'a company name matched only by a MASTER co-owner'],
+    ['3250003', 'a company name matched only by a DEREG co-owner'],
+    ['3250009', 'the company half of a company pair matched by a DEREG registrant'],
+  ])('publishes %s: %s', (code) => {
+    expect(flags.get(code)).toBe(0);
+  });
+
+  it.each([
+    ['3250004', 'a company name an individual MASTER registrant on the code has'],
+    ['3250005', 'a company name a MASTER registrant with no registrant type has'],
+    [
+      '3250006',
+      'a personal name matched only by a DEREG registrant, beside an organization elsewhere',
+    ],
+    ['3250008', 'the person in a company pair matched by a DEREG registrant'],
+  ])('withholds %s: %s', (code) => {
+    expect(flags.get(code)).toBe(1);
+  });
+
+  it('shows and matches the published company name with redaction on', async () => {
+    const service = new RegistryService({ mirrorPath, databaseUrl, redactOwnerPii: true });
+    try {
+      expect((await service.getAircraftType('3250001', ctx))?.manufacturer).toBe(
+        'CESSNA AIRCRAFT CO',
+      );
+      const types = await service.searchAircraftTypes(
+        { query: 'cessna aircraft co 162', limit: 25, offset: 0 },
+        ctx,
+      );
+      expect(types.items.map(({ code, manufacturer }) => [code, manufacturer])).toEqual([
+        ['3250001', 'CESSNA AIRCRAFT CO'],
+      ]);
+      const registrations = await service.searchRegistrations(
+        { makeModel: 'cessna aircraft co', limit: 25, offset: 0 },
+        ctx,
+      );
+      expect(registrations.items.map(({ nNumber, make }) => [nNumber, make])).toEqual([
+        ['32501', 'CESSNA AIRCRAFT CO'],
+      ]);
+    } finally {
+      await service.mirrorInstance.close();
+    }
+  });
+});
+
+/**
+ * Models that carry a registrant's name. A builder-certification 1/2 model is
+ * withheld when its builder name is withheld and shares a core word with it, or
+ * when it holds every core word (two or more) of a type 1/2/4/9 registrant, a
+ * co-owner, or a DEREG name on the code. Each ACFTREF code carries one case.
+ */
+describe('aircraft models that name a registrant', () => {
+  const databaseUrl = 'https://example.invalid/registry.zip';
+  const ctx = createMockContext();
+  const acftref = [
+    'CODE,MFR,MODEL,TYPE-ACFT,BUILD-CERT-IND',
+    '3260001,JANE Q DOE,JANE DOE SPECIAL,4,1',
+    '3260002,JANE Q DOE,DOE ONE,4,1',
+    '3260003,PUBLIC KIT WORKS,PK-1 SPECIAL,4,1',
+    '3260004,JOHN A SMITH,RV-7,4,1',
+    '3260005,ACME AERO INC,ACME 100,4,1',
+    '3260006,KIT WORKS,ROE RICHARD SPECIAL,4,2',
+    '3260007,KIT WORKS TWO,MARY JONES 1,4,1',
+    '3260008,KIT WORKS THREE,PAT LEE II,4,1',
+    '3260009,KIT WORKS FOUR,SAM GREEN X,4,1',
+    '3260010,KIT WORKS FIVE,SMITH SPECIAL,4,1',
+    '3260011,KIT WORKS SIX,BLUE SKY FLYERS,4,1',
+    '3260012,CERTIFIED MAKER,TOM BAKER,4,0',
+    '3260013,KIT WORKS SEVEN,ANN WHITE,4,1',
+  ];
+  const master = [
+    'N-NUMBER,MFR MDL CODE,NAME,OTHER NAMES(1),TYPE REGISTRANT,KIT MODEL',
+    '33001,3260001,DOE JANE Q,,1,JANE DOE SPECIAL',
+    '33011,3260001,DOE JANE Q,,1,jane doe special',
+    '33021,3260001,DOE JANE Q,,1,RV-7',
+    '33002,3260002,DOE JANE Q,,1,',
+    '33003,3260003,PUBLIC OWNER,,1,PK-1 SPECIAL',
+    '33004,3260004,SMITH JOHN A,,1,',
+    '33005,3260005,PILOT PRIVATE,,1,',
+    '33006,3260006,ROE RICHARD,,1,',
+    '33007,3260007,SKY CLUB LLC,JONES MARY K,7,',
+    '33010,3260010,SMITH,,1,',
+    '33013,3260011,BLUE SKY FLYERS,,3,',
+    '33012,3260012,BAKER TOM,,1,',
+    '33014,3260013,WHITE ANN,,,',
+  ];
+  const dereg = [
+    'N-NUMBER,MFR-MDL-CODE,NAME,OTHER-NAMES(1),CANCEL-DATE',
+    '43001,3260001,EARLIER OWNER,,20190101',
+    '43005,3260005,ACME AERO INC,,20200101',
+    '43008,3260008,LEE PAT,,20200101',
+    '43009,3260009,UNRELATED PERSON,GREEN SAM,20200101',
+  ];
+  const mirrorPath = tempDbPath();
+  const models = Object.fromEntries(
+    acftref.slice(1).map((line) => {
+      const [code, , model] = line.split(',');
+      return [String(code), String(model)];
+    }),
+  );
+  const visibleModels = async (service: RegistryService) =>
+    Object.fromEntries(
+      await Promise.all(
+        Object.keys(models).map(async (code) => [
+          code,
+          (await service.getAircraftType(code, ctx))?.model,
+        ]),
+      ),
+    );
+
+  beforeAll(async () => {
+    const mirror = createRegistryMirror({ mirrorPath, databaseUrl });
+    const zip = makeZip([
+      { name: 'ENGINE.txt', data: Buffer.from(engineTxt) },
+      { name: 'RESERVED.txt', data: Buffer.from(reservedTxt) },
+      { name: 'ACFTREF.txt', data: Buffer.from(acftref.join('\n')) },
+      { name: 'DEREG.txt', data: Buffer.from(dereg.join('\n')) },
+      { name: 'MASTER.txt', data: Buffer.from(master.join('\n')) },
+    ]);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(zip));
+    try {
+      await mirror.runSync({ mode: 'init' });
+    } finally {
+      fetch.mockRestore();
+      await mirror.close();
+    }
+  });
+
+  const withheld = [
+    ['3260001', 'a withheld builder name sharing a core word, also naming the registrant'],
+    ['3260002', 'a withheld builder name sharing one core word'],
+    ['3260006', 'every core word of an individual MASTER registrant under a public builder'],
+    ['3260007', 'every core word of a MASTER co-owner beside an organization registrant'],
+    ['3260008', 'every core word of a DEREG registrant'],
+    ['3260009', 'every core word of a DEREG co-owner'],
+  ] as const;
+  const kept = [
+    ['3260003', 'a model naming no registrant'],
+    ['3260004', 'a withheld builder name sharing no word with the model'],
+    ['3260005', "a company's product model, its name published despite a DEREG match"],
+    ['3260010', 'a registrant name with one core word'],
+    ['3260011', 'an organization registrant name'],
+    ['3260012', 'a type-certificated model'],
+    ['3260013', 'a MASTER registrant with no registrant type'],
+  ] as const;
+
+  it.each(withheld)('withholds %s with redaction on: %s', async (code) => {
+    const service = new RegistryService({ mirrorPath, databaseUrl, redactOwnerPii: true });
+    try {
+      const type = await service.getAircraftType(code, ctx);
+      expect(type).toMatchObject({ code });
+      expect(type).not.toHaveProperty('model');
+    } finally {
+      await service.mirrorInstance.close();
+    }
+  });
+
+  it.each(kept)('keeps %s with redaction on: %s', async (code) => {
+    const service = new RegistryService({ mirrorPath, databaseUrl, redactOwnerPii: true });
+    try {
+      expect((await service.getAircraftType(code, ctx))?.model).toBe(models[code]);
+    } finally {
+      await service.mirrorInstance.close();
+    }
+  });
+
+  it('stores the classification for every type-certificated and amateur-built code', async () => {
+    const mirror = createRegistryMirror({ mirrorPath, databaseUrl });
+    try {
+      const rows = (await mirror.raw())
+        .prepare<{ code: string; model_redacted: number | null }>(
+          'SELECT code, model_redacted FROM aircraft_ref ORDER BY code',
+        )
+        .all();
+      expect(
+        Object.fromEntries(rows.map(({ code, model_redacted }) => [code, model_redacted])),
+      ).toEqual(
+        Object.fromEntries(
+          Object.keys(models).map((code) => [
+            code,
+            withheld.some(([hidden]) => hidden === code) ? 1 : 0,
+          ]),
+        ),
+      );
+    } finally {
+      await mirror.close();
+    }
+  });
+
+  it('outputs every model with redaction off', async () => {
+    const service = new RegistryService({ mirrorPath, databaseUrl, redactOwnerPii: false });
+    try {
+      expect(await visibleModels(service)).toEqual(models);
+    } finally {
+      await service.mirrorInstance.close();
+    }
+  });
+
+  it('withholds a kit model repeating a withheld model, in any case, and keeps a different one', async () => {
+    const redacted = new RegistryService({ mirrorPath, databaseUrl, redactOwnerPii: true });
+    const open = new RegistryService({ mirrorPath, databaseUrl, redactOwnerPii: false });
+    const kit = async (service: RegistryService, nNumber: string) =>
+      (await service.lookupRegistration(nNumber, ctx))?.kitModel;
+    try {
+      expect(await kit(redacted, '33001')).toBeUndefined();
+      expect(await kit(redacted, '33011')).toBeUndefined();
+      expect(await kit(redacted, '33021')).toBe('RV-7');
+      expect(await kit(redacted, '33003')).toBe('PK-1 SPECIAL');
+      expect(await kit(open, '33001')).toBe('JANE DOE SPECIAL');
+      expect(await kit(open, '33011')).toBe('jane doe special');
+    } finally {
+      await Promise.all([redacted.mirrorInstance.close(), open.mirrorInstance.close()]);
     }
   });
 });

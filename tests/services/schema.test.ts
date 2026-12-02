@@ -9,7 +9,7 @@
 
 import { type SqliteHandle, sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
 import { afterEach, describe, expect, it } from 'vitest';
-import { visibleManufacturer } from '@/services/registry/registry-search.js';
+import { visibleManufacturer, visibleModel } from '@/services/registry/registry-search.js';
 import { withRegistrySnapshot } from '@/services/registry/registry-snapshot.js';
 import {
   AIRCRAFT_REF_FTS,
@@ -20,7 +20,7 @@ import {
   RESERVED_TABLE,
   registrationStoreSpec,
 } from '@/services/registry/schema.js';
-import { tempDbPath } from '../fixtures/build-fixture-db.js';
+import { markClassificationCurrent, tempDbPath } from '../fixtures/build-fixture-db.js';
 
 /** Table/index names present in `sqlite_master` after a fresh open. */
 async function objectNames(store: ReturnType<typeof sqliteMirrorStore>): Promise<Set<string>> {
@@ -276,7 +276,7 @@ describe('builder classification reset on upgrade from version 2', () => {
     const upgraded = sqliteMirrorStore(spec);
     try {
       const handle = await upgraded.raw();
-      expect(version(handle)).toBe(3);
+      expect(version(handle)).toBe(spec.version);
       expect(classification(handle)).toEqual([
         { code: '3230000', flag: 0, make: 'CERTIFIED MAKER' },
         { code: '3230001', flag: null, make: null },
@@ -289,13 +289,15 @@ describe('builder classification reset on upgrade from version 2', () => {
     }
   });
 
-  it('keeps a version 3 classification across reopen', async () => {
+  it('keeps a current classification across reopen', async () => {
     const path = tempDbPath();
     const first = sqliteMirrorStore(registrationStoreSpec(path));
-    (await first.raw()).exec(`
+    const firstHandle = await first.raw();
+    firstHandle.exec(`
       INSERT INTO aircraft_ref (code, mfr, builder_cert_code, manufacturer_redacted)
       VALUES ('3230001', 'PUBLIC KIT WORKS', '1', 0);
     `);
+    markClassificationCurrent(firstHandle);
     await first.close();
 
     const reopened = sqliteMirrorStore(registrationStoreSpec(path));
@@ -305,6 +307,208 @@ describe('builder classification reset on upgrade from version 2', () => {
       ]);
     } finally {
       await reopened.close();
+    }
+  });
+});
+
+describe('classification record on upgrade from version 3', () => {
+  it('starts with no record, so names a version 3 store classified stay withheld until a rebuild', async () => {
+    const spec = registrationStoreSpec(tempDbPath());
+    const v3 = sqliteMirrorStore({
+      ...spec,
+      version: 3,
+      migrations: spec.migrations?.filter((migration) => migration.version <= 3) ?? [],
+    });
+    const old = await v3.raw();
+    old.exec(`
+      INSERT INTO aircraft_ref (code, mfr, builder_cert_code, manufacturer_redacted) VALUES
+        ('3240000', 'CERTIFIED MAKER', '0', 0),
+        ('3240001', 'PUBLIC KIT WORKS', '1', 0),
+        ('3240002', 'PUBLIC BALLOON WORKS', '2', 0),
+        ('3240003', 'JOHN A SMITH', '1', 1);
+      INSERT INTO registry_generation (id, owner, generation, loading, data_as_of)
+        VALUES (1, 'version-3-release', 7, 0, '2026-11-30');
+    `);
+    await v3.close();
+
+    const upgraded = sqliteMirrorStore(spec);
+    try {
+      const handle = await upgraded.raw();
+      expect(
+        handle.prepare<{ v: number }>('SELECT MAX(version) AS v FROM schema_version').get()?.v,
+      ).toBe(spec.version);
+      expect(handle.prepare('SELECT * FROM registry_classification').all()).toEqual([]);
+      expect(
+        handle
+          .prepare(
+            `SELECT code, ${visibleManufacturer('ref.mfr', true)} AS make
+               FROM aircraft_ref AS ref ORDER BY code`,
+          )
+          .all(),
+      ).toEqual([
+        { code: '3240000', make: 'CERTIFIED MAKER' },
+        { code: '3240001', make: null },
+        { code: '3240002', make: null },
+        { code: '3240003', make: null },
+      ]);
+    } finally {
+      await upgraded.close();
+    }
+  });
+});
+
+describe('model classification column', () => {
+  const models = (handle: SqliteHandle) =>
+    handle
+      .prepare<{ code: string; flag: number | null; model: string | null }>(
+        `SELECT code, model_redacted AS flag, ${visibleModel('ref.model', true)} AS model
+           FROM aircraft_ref AS ref ORDER BY code`,
+      )
+      .all();
+
+  it('creates the column on a database that never existed, unclassified until a rebuild', async () => {
+    const store = sqliteMirrorStore(registrationStoreSpec(tempDbPath()));
+    try {
+      const handle = await store.raw();
+      handle.exec(
+        "INSERT INTO aircraft_ref (code, model, builder_cert_code) VALUES ('3270001', 'JANE DOE SPECIAL', '1')",
+      );
+      markClassificationCurrent(handle);
+      expect(models(handle)).toEqual([{ code: '3270001', flag: null, model: null }]);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('withholds the models a version 3 store held until a rebuild, keeping type-certificated ones', async () => {
+    const spec = registrationStoreSpec(tempDbPath());
+    const v3 = sqliteMirrorStore({
+      ...spec,
+      version: 3,
+      migrations: spec.migrations?.filter((migration) => migration.version <= 3) ?? [],
+    });
+    const old = await v3.raw();
+    old.exec(`
+      INSERT INTO aircraft_ref (code, model, builder_cert_code, manufacturer_redacted) VALUES
+        ('3270000', 'CM-1', '0', 0),
+        ('3270001', 'JANE DOE SPECIAL', '1', 1),
+        ('3270002', 'PK-1', '2', 0),
+        ('3270003', 'UM-3', NULL, NULL);
+      INSERT INTO registry_generation (id, owner, generation, loading, data_as_of)
+        VALUES (1, 'version-3-release', 7, 0, '2026-11-30');
+    `);
+    await v3.close();
+
+    const upgraded = sqliteMirrorStore(spec);
+    try {
+      expect(models(await upgraded.raw())).toEqual([
+        { code: '3270000', flag: null, model: 'CM-1' },
+        { code: '3270001', flag: null, model: null },
+        { code: '3270002', flag: null, model: null },
+        { code: '3270003', flag: null, model: 'UM-3' },
+      ]);
+    } finally {
+      await upgraded.close();
+    }
+  });
+
+  it('reopens a store whose recorded version was set back below 4, keeping the column', async () => {
+    const path = tempDbPath();
+    const first = sqliteMirrorStore(registrationStoreSpec(path));
+    const handle = await first.raw();
+    handle.exec(`
+      INSERT INTO aircraft_ref (code, model, builder_cert_code, model_redacted)
+        VALUES ('3270002', 'PK-1', '2', 0);
+      DELETE FROM schema_version;
+      INSERT INTO schema_version (version, applied_at) VALUES (3, '2026-11-30T00:00:00Z');
+    `);
+    await first.close();
+
+    const reopened = sqliteMirrorStore(registrationStoreSpec(path));
+    try {
+      const again = await reopened.raw();
+      expect(again.prepare('SELECT MAX(version) AS v FROM schema_version').get()).toEqual({
+        v: 5,
+      });
+      expect(again.prepare('SELECT code, model_redacted FROM aircraft_ref').all()).toEqual([
+        { code: '3270002', model_redacted: 0 },
+      ]);
+    } finally {
+      await reopened.close();
+    }
+  });
+});
+
+describe('cancellation-search indexes', () => {
+  const cancellationIndexes = [
+    'idx_dereg_serial_nocase',
+    'idx_dereg_mfr_mdl_code',
+    'idx_dereg_export_country',
+    'idx_dereg_cancel_date',
+  ];
+  const indexNames = (handle: SqliteHandle) =>
+    handle
+      .prepare<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'index'`)
+      .all()
+      .map(({ name }) => name);
+  const version = (handle: SqliteHandle) =>
+    handle.prepare<{ v: number }>('SELECT MAX(version) AS v FROM schema_version').get()?.v;
+  const plan = (handle: SqliteHandle, sql: string, ...params: string[]) =>
+    handle
+      .prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...params)
+      .map(({ detail }) => detail)
+      .join('\n');
+
+  it('creates every cancellation-search index on a database that never existed', async () => {
+    const store = sqliteMirrorStore(registrationStoreSpec(tempDbPath()));
+    try {
+      const handle = await store.raw();
+      expect(version(handle)).toBe(5);
+      expect(indexNames(handle)).toEqual(expect.arrayContaining(cancellationIndexes));
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('adds them to a version 3 store at its next open, keeping its rows', async () => {
+    const spec = registrationStoreSpec(tempDbPath());
+    const v3 = sqliteMirrorStore({
+      ...spec,
+      version: 3,
+      migrations: spec.migrations?.filter((migration) => migration.version <= 3) ?? [],
+    });
+    const old = await v3.raw();
+    old.exec(`
+      INSERT INTO dereg (n_number, serial_number, mfr_mdl_code, cancel_date, export_country)
+      VALUES ('610DR', '172S9001', '2072714', '2019-03-04', 'CANADA'),
+             ('611DR', '172s9001', '2072715', NULL, NULL);
+    `);
+    expect(version(old)).toBe(3);
+    for (const name of cancellationIndexes) expect(indexNames(old)).not.toContain(name);
+    await v3.close();
+
+    const upgraded = sqliteMirrorStore(spec);
+    try {
+      const handle = await upgraded.raw();
+      expect(version(handle)).toBe(5);
+      expect(indexNames(handle)).toEqual(expect.arrayContaining(cancellationIndexes));
+      const serial =
+        'SELECT n_number FROM dereg WHERE serial_number = ? COLLATE NOCASE ORDER BY rowid';
+      expect(handle.prepare(serial).all('172S9001')).toEqual([
+        { n_number: '610DR' },
+        { n_number: '611DR' },
+      ]);
+      expect(plan(handle, serial, '172S9001')).toContain('idx_dereg_serial_nocase');
+      expect(
+        plan(
+          handle,
+          'SELECT n_number FROM dereg WHERE cancel_date <= ? ORDER BY cancel_date DESC',
+          '2020-01-01',
+        ),
+      ).toContain('idx_dereg_cancel_date');
+    } finally {
+      await upgraded.close();
     }
   });
 });

@@ -24,7 +24,7 @@ export const registrationResource = resource('faa://registration/{nNumber}', {
       .string()
       .min(1)
       .describe(
-        'US registration N-number. Accepts "N12345" or "12345" (leading N optional). Shape: 1–5 characters — a leading digit 1–9, then digits, optionally ending in 1–2 letters (I and O are unused).',
+        'US registration N-number. Accepts "N12345", "N-12345" or "12345": an optional leading N or N-, then 1–5 characters — a leading digit 1–9, then digits, optionally ending in 1–2 letters (I and O are unused).',
       ),
   }),
   output: registrationRecordSchema,
@@ -43,9 +43,9 @@ export const registrationResource = resource('faa://registration/{nNumber}', {
       // Raised in registry-service's shared N-number gate, not in this handler.
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The N-number is not structurally valid (after the optional leading "N": 1–5 characters, a leading digit 1–9, then digits, optionally 1–2 trailing letters; I and O are unused).',
+      when: 'The N-number is not structurally valid (after an optional leading "N" or "N-": 1–5 characters, a leading digit 1–9, then digits, optionally 1–2 trailing letters; I and O are unused).',
       recovery:
-        'Request a valid N-number such as "N172SP" or "N12345" (leading N optional), or use faa_search_registrations to find one by make/model, state, or Mode S code.',
+        'Request a valid N-number such as "N172SP", "N-172SP" or "N12345" (leading N or N- optional), or use faa_search_registrations to find one by make/model, state, or Mode S code.',
     },
   ],
 

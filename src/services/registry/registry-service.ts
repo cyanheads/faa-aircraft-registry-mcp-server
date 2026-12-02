@@ -1,7 +1,8 @@
 /**
  * @fileoverview Registry service — the read path over the on-disk FAA SQLite
  * mirror. Reads lookup, status and search results in one SQLite snapshot per
- * request, applying manufacturer and owner redaction before results are exposed.
+ * request, applying manufacturer, model and owner redaction before results are
+ * exposed.
  * @module services/registry/registry-service
  */
 
@@ -31,15 +32,19 @@ import {
 } from './normalize.js';
 import { createRegistryMirror } from './registry-mirror.js';
 import {
+  CANCELLATION_SOURCE,
+  cancellationColumns,
+  cancellationConditions,
   REGISTRATION_REFERENCE_JOIN,
   readAircraftTypes,
+  readCancellations,
   readRegistrations,
   visibleManufacturer,
+  visibleModel,
 } from './registry-search.js';
 import { type RegistrySnapshot, withRegistrySnapshot } from './registry-snapshot.js';
 import {
   AIRCRAFT_REF_TABLE,
-  DEREG_TABLE,
   ENGINE_REF_TABLE,
   REGISTRATION_TABLE,
   RESERVED_TABLE,
@@ -49,6 +54,8 @@ import {
   type AircraftTypeSearchFilters,
   type AircraftTypeSummary,
   type CancellationRecord,
+  type CancellationSearchFilters,
+  type CancellationSummary,
   type CodedValue,
   compact,
   type OwnerDetail,
@@ -104,6 +111,9 @@ function numZeroAsBlank(row: Row, key: string): number | undefined {
   return value === 0 ? undefined : value;
 }
 
+/** The first five characters of a code — manufacturer and model, any series. */
+const MANUFACTURER_MODEL_PREFIX = /^[0-9A-Z]{5}$/;
+
 export class RegistryService {
   private readonly mirror: Mirror;
   private readonly redactOwnerPii: boolean;
@@ -143,15 +153,18 @@ export class RegistryService {
    */
   private failInvalidNNumber(input: string): never {
     throw validationError(
-      `"${input}" is not a valid US N-number. Expected 1–5 characters after an optional leading "N": a leading digit 1–9, then digits, optionally ending in one or two letters (I and O are not used). Example: N172SP.`,
+      `"${input}" is not a valid US N-number. Expected 1–5 characters after an optional leading "N" or "N-": a leading digit 1–9, then digits, optionally ending in one or two letters (I and O are not used). Example: N172SP.`,
       { reason: 'invalid_n_number' },
     );
   }
 
   /** Reject a malformed manufacturer/model/series code before querying. */
-  private failInvalidCode(input: string): never {
+  private failInvalidCode(
+    input: string,
+    expected = '6–7 uppercase alphanumeric characters (e.g. "2072714")',
+  ): never {
     throw validationError(
-      `"${input}" is not a valid manufacturer/model/series code. Expected 6–7 uppercase alphanumeric characters (e.g. "2072714"). Discover codes with faa_search_aircraft_types.`,
+      `"${input}" is not a valid manufacturer/model/series code. Expected ${expected}. Discover codes with faa_search_aircraft_types.`,
       { reason: 'invalid_code' },
     );
   }
@@ -171,6 +184,7 @@ export class RegistryService {
           `SELECT r.*, ${visibleManufacturer('r.make', this.redactOwnerPii)} AS visible_make,
                 ref.mfr AS reference_make,
                 ${visibleManufacturer('ref.mfr', this.redactOwnerPii)} AS visible_reference_make,
+                ${visibleModel('r.model', this.redactOwnerPii)} AS visible_model,
                 engine.horsepower, engine.thrust
            FROM ${REGISTRATION_TABLE} AS r ${REGISTRATION_REFERENCE_JOIN}
            LEFT JOIN ${ENGINE_REF_TABLE} AS engine ON engine.code = r.eng_mfr_mdl_code
@@ -193,7 +207,8 @@ export class RegistryService {
       ctx.log.debug('Looking up aircraft type', { code });
       const row = handle
         .prepare<Row>(
-          `SELECT ref.*, ${visibleManufacturer('ref.mfr', this.redactOwnerPii)} AS visible_make
+          `SELECT ref.*, ${visibleManufacturer('ref.mfr', this.redactOwnerPii)} AS visible_make,
+                ${visibleModel('ref.model', this.redactOwnerPii)} AS visible_model
            FROM ${AIRCRAFT_REF_TABLE} AS ref WHERE ref.code = ?`,
         )
         .get(code);
@@ -230,6 +245,32 @@ export class RegistryService {
   }
 
   /**
+   * Search DEREG cancellation rows by serial number, manufacturer/model code,
+   * export country or cancel-date range, newest first. Filters are AND-combined
+   * and blank is unset. Caller-input errors (`invalid_code`, `invalid_date`,
+   * `no_filters`, `invalid_date_range`) are raised before the mirror is read.
+   */
+  async searchCancellations(
+    filters: CancellationSearchFilters,
+    ctx: Context,
+    onSnapshot?: SnapshotObserver,
+  ): Promise<SearchPage<CancellationSummary>> {
+    const code = filters.manufacturerModelCode?.trim().toUpperCase() || undefined;
+    if (code && !isValidAircraftCode(code) && !MANUFACTURER_MODEL_PREFIX.test(code)) {
+      this.failInvalidCode(
+        code,
+        '5 uppercase alphanumeric characters for every series of one manufacturer and model (e.g. "20727"), or 6–7 for one exact code (e.g. "2072714")',
+      );
+    }
+    const match = cancellationConditions(filters, code);
+    return await this.read((handle) => {
+      ctx.log.debug('Searching cancellations', { limit: filters.limit, offset: filters.offset });
+      const page = readCancellations(handle, match, this.redactOwnerPii, filters);
+      return { ...page, items: page.items.map((row) => this.toCancellationSummary(row)) };
+    }, onSnapshot);
+  }
+
+  /**
    * Resolve registration + airworthiness status across all three status files in
    * priority order — active (MASTER), reserved, then deregistered.
    * Returns a discriminated `recordType`; an unmatched number is a valid
@@ -251,26 +292,12 @@ export class RegistryService {
   private readRegistrationStatus(handle: SqliteHandle, nNumber: string): RegistrationStatusResult {
     const history = handle
       .prepare<Row>(
-        `SELECT d.cancel_date, d.serial_number, d.mfr_mdl_code, d.status_code,
-              d.export_country, d.year_mfr, d.mode_s_code_hex, ref.model,
-              ${visibleManufacturer('ref.mfr', this.redactOwnerPii)} AS visible_make
-         FROM ${DEREG_TABLE} AS d
-         LEFT JOIN ${AIRCRAFT_REF_TABLE} AS ref ON ref.code = d.mfr_mdl_code
+        `SELECT ${cancellationColumns(this.redactOwnerPii)} FROM ${CANCELLATION_SOURCE}
         WHERE d.n_number = ?
         ORDER BY NULLIF(d.cancel_date, '') DESC, d.rowid`,
       )
       .all(nNumber);
-    const cancellations = history.map((row) =>
-      compact<CancellationRecord>({
-        cancelDate: str(row, 'cancel_date'),
-        serialNumber: str(row, 'serial_number'),
-        manufacturerModelCode: str(row, 'mfr_mdl_code'),
-        make: str(row, 'visible_make'),
-        model: str(row, 'model'),
-        exportCountry: str(row, 'export_country'),
-        status: coded(str(row, 'status_code'), decodeStatusCode),
-      }),
-    );
+    const cancellations = history.map((row) => this.toCancellationRecord(row));
     const current = {
       nNumber,
       nNumberDisplay: displayNNumber(nNumber),
@@ -332,10 +359,15 @@ export class RegistryService {
 
   // --- Row → domain mappers ---
 
-  /** Map a `registration` row to a full decoded record, redacting owner PII. */
+  /**
+   * Map a `registration` row to a full decoded record, redacting owner PII. A kit
+   * manufacturer or kit model that repeats a withheld make or model is withheld
+   * with it, compared without case.
+   */
   private toRegistrationRecord(row: Row): RegistrationRecord {
     const nNumber = String(row.n_number);
     const make = str(row, 'visible_make');
+    const model = str(row, 'visible_model');
     const kitManufacturer = str(row, 'kit_mfr');
     const kitName = kitManufacturer?.toUpperCase();
     const hiddenKit =
@@ -344,6 +376,12 @@ export class RegistryService {
       ((!str(row, 'visible_reference_make') &&
         kitName === str(row, 'reference_make')?.toUpperCase()) ||
         (!make && kitName === str(row, 'make')?.toUpperCase()));
+    const kitModel = str(row, 'kit_model');
+    const hiddenKitModel =
+      this.redactOwnerPii &&
+      !model &&
+      kitModel !== undefined &&
+      kitModel.toUpperCase() === str(row, 'model')?.toUpperCase();
     const classCode = str(row, 'airworthiness_class_code');
     const rawOperations = row.approved_operations_raw;
     return compact<RegistrationRecord>({
@@ -355,7 +393,7 @@ export class RegistryService {
       manufacturerModelCode: str(row, 'mfr_mdl_code'),
       engineManufacturerModelCode: str(row, 'eng_mfr_mdl_code'),
       make,
-      model: str(row, 'model'),
+      model,
       aircraftType: coded(str(row, 'aircraft_type_code'), decodeTypeAircraft),
       engineType: coded(str(row, 'engine_type_code'), decodeTypeEngine),
       engineMake: str(row, 'engine_make'),
@@ -364,6 +402,8 @@ export class RegistryService {
       engineThrustLbs: numZeroAsBlank(row, 'thrust'),
       yearManufactured: numZeroAsBlank(row, 'year_mfr'),
       region: coded(str(row, 'region_code'), decodeRegion),
+      // Public on search summaries in both modes; only the owner block is PII.
+      state: str(row, 'state'),
       lastActionDate: str(row, 'last_action_date'),
       certIssueDate: str(row, 'cert_issue_date'),
       airworthinessClass: coded(classCode, decodeAirworthinessClass),
@@ -379,7 +419,7 @@ export class RegistryService {
       modeSCodeHex: str(row, 'mode_s_code_hex'),
       uniqueId: str(row, 'unique_id'),
       kitManufacturer: hiddenKit ? undefined : kitManufacturer,
-      kitModel: str(row, 'kit_model'),
+      kitModel: hiddenKitModel ? undefined : kitModel,
       owner: this.redactOwnerPii ? undefined : this.buildOwnerDetail(row),
     });
   }
@@ -422,7 +462,7 @@ export class RegistryService {
       ownerRedacted: this.redactOwnerPii,
       make: str(row, 'visible_make'),
       manufacturerModelCode: str(row, 'mfr_mdl_code'),
-      model: str(row, 'model'),
+      model: str(row, 'visible_model'),
       yearManufactured: numZeroAsBlank(row, 'year_mfr'),
       state: str(row, 'state'),
       aircraftType: coded(str(row, 'aircraft_type_code'), decodeTypeAircraft),
@@ -440,7 +480,7 @@ export class RegistryService {
     return compact<AircraftTypeRecord>({
       code: String(row.code),
       manufacturer: str(row, 'visible_make'),
-      model: str(row, 'model'),
+      model: str(row, 'visible_model'),
       aircraftType: coded(str(row, 'aircraft_type_code'), decodeTypeAircraft),
       engineType: coded(str(row, 'engine_type_code'), decodeTypeEngine),
       category: coded(str(row, 'category_code'), decodeAircraftCategory),
@@ -461,12 +501,37 @@ export class RegistryService {
     return compact<AircraftTypeSummary>({
       code: String(row.code),
       manufacturer: str(row, 'visible_make'),
-      model: str(row, 'model'),
+      model: str(row, 'visible_model'),
       aircraftType: coded(str(row, 'aircraft_type_code'), decodeTypeAircraft),
       category: coded(str(row, 'category_code'), decodeAircraftCategory),
       // num_engines keeps a literal 0 — a real value for unpowered aircraft (gliders, balloons), not a blank sentinel.
       numberOfEngines: num(row, 'num_engines'),
       numberOfSeats: numZeroAsBlank(row, 'num_seats'),
+    });
+  }
+
+  /** Map a `cancellationColumns` row to one status-history entry. */
+  private toCancellationRecord(row: Row): CancellationRecord {
+    return compact<CancellationRecord>({
+      cancelDate: str(row, 'cancel_date'),
+      serialNumber: str(row, 'serial_number'),
+      manufacturerModelCode: str(row, 'mfr_mdl_code'),
+      make: str(row, 'visible_make'),
+      model: str(row, 'visible_model'),
+      exportCountry: str(row, 'export_country'),
+      status: coded(str(row, 'status_code'), decodeStatusCode),
+    });
+  }
+
+  /** Map a `cancellationColumns` row to a search result: its history entry plus its mark. */
+  private toCancellationSummary(row: Row): CancellationSummary {
+    const nNumber = String(row.n_number);
+    return compact<CancellationSummary>({
+      nNumber,
+      nNumberDisplay: displayNNumber(nNumber),
+      ...this.toCancellationRecord(row),
+      yearManufactured: numZeroAsBlank(row, 'year_mfr'),
+      modeSCodeHex: str(row, 'mode_s_code_hex'),
     });
   }
 }

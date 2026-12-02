@@ -72,6 +72,8 @@ export interface RegistrationRecord {
   ownerRedacted: boolean;
   region?: CodedValue;
   serialNumber?: string;
+  /** Registrant state/territory abbreviation — returned in both redaction modes. */
+  state?: string;
   status?: CodedValue;
   uniqueId?: string;
   yearManufactured?: number;
@@ -138,6 +140,16 @@ export interface CancellationRecord {
   model?: string;
   serialNumber?: string;
   status?: CodedValue;
+}
+
+/** One DEREG row from a cancellation search: its history fields plus the mark it was under. */
+export interface CancellationSummary extends CancellationRecord {
+  /** The ICAO 24-bit address (hex) of the mark, not of the airframe. */
+  modeSCodeHex?: string;
+  /** Normalized N-number without the leading `N`. */
+  nNumber: string;
+  nNumberDisplay: string;
+  yearManufactured?: number;
 }
 
 /** Discriminated registration-status resolution across all three status files. */
@@ -207,6 +219,26 @@ export interface AircraftTypeSearchFilters {
   /** Zero-based index of the first row to return. */
   offset: number;
   query?: string;
+}
+
+/**
+ * Search filters for {@link RegistryService.searchCancellations}, AND-combined.
+ * A blank or whitespace-only string is unset; at least one filter is required.
+ */
+export interface CancellationSearchFilters {
+  /** Earliest cancel date, YYYY-MM-DD, inclusive. An undated row never matches a bound. */
+  cancelDateFrom?: string;
+  /** Latest cancel date, YYYY-MM-DD, inclusive. An undated row never matches a bound. */
+  cancelDateTo?: string;
+  /** Case-insensitive prefix of the FAA's export-country spelling. */
+  exportCountry?: string;
+  limit: number;
+  /** Five characters (manufacturer + model) match every series; 6–7 match one code exactly. */
+  manufacturerModelCode?: string;
+  /** Zero-based index of the first row to return. */
+  offset: number;
+  /** Exact serial number, trimmed and matched case-insensitively. */
+  serialNumber?: string;
 }
 
 /** A result page that discloses truncation and the total against the requested cap. */

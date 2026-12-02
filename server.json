@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/faa-aircraft-registry-mcp-server",
-  "description": "Offline, keyless lookup of the US civil aircraft registry — decode N-numbers, search records.",
+  "description": "Offline, keyless US civil aircraft registry — decode N-numbers, search records and cancellations.",
   "repository": {
     "url": "https://github.com/cyanheads/faa-aircraft-registry-mcp-server",
     "source": "github"
@@ -23,7 +23,7 @@
       "environmentVariables": [
         {
           "name": "FAA_REDACT_OWNER_PII",
-          "description": "Redact owner name/address and builder names matching a current or former registrant, and disable owner-name search. Redacted by default; set to false only on trusted local installs. Unset/empty/malformed resolves to redacted.",
+          "description": "Redact owner name/address, builder names matching the personal name of a current or former registrant, and models naming one, and disable owner-name search. Redacted by default; set to false only on trusted local installs. Unset/empty/malformed resolves to redacted.",
           "format": "string",
           "isRequired": false,
           "default": "true"
@@ -76,7 +76,7 @@
         },
         {
           "name": "FAA_REDACT_OWNER_PII",
-          "description": "Redact owner name/address and builder names matching a current or former registrant, and disable owner-name search. Redacted by default; set to false only on trusted local installs. Unset/empty/malformed resolves to redacted.",
+          "description": "Redact owner name/address, builder names matching the personal name of a current or former registrant, and models naming one, and disable owner-name search. Redacted by default; set to false only on trusted local installs. Unset/empty/malformed resolves to redacted.",
           "format": "string",
           "isRequired": false,
           "default": "true"

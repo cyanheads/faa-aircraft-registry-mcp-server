@@ -23,6 +23,12 @@ export const RESERVED_TABLE = 'reserved';
 export const AIRCRAFT_REF_FTS = 'aircraft_ref_fts';
 /** The FAA generation marker, written with the wipe and published with terminal sync state. */
 export const REGISTRY_GENERATION_TABLE = 'registry_generation';
+/**
+ * The classification record: the rule a rebuild classified registrant-derived
+ * fields by, and the generation it classified. Releases before store version 4
+ * never write it, so a rebuild by one of them leaves it naming an older generation.
+ */
+export const REGISTRY_CLASSIFICATION_TABLE = 'registry_classification';
 
 /**
  * Column scopes for user-supplied search terms. Every free-text filter is
@@ -50,7 +56,7 @@ export function registrationStoreSpec(path: string): SqliteMirrorStoreSpec {
     path,
     table: REGISTRATION_TABLE,
     primaryKey: 'n_number',
-    version: 3,
+    version: 5,
     columns: {
       n_number: 'TEXT',
       serial_number: 'TEXT',
@@ -104,6 +110,8 @@ export function registrationStoreSpec(path: string): SqliteMirrorStoreSpec {
       auxiliaryTablesMigration(),
       { version: 2, up: upgradeRegistryTables },
       { version: 3, up: resetBuilderClassification },
+      { version: 4, up: addClassificationRecord },
+      { version: 5, up: addCancellationSearchIndexes },
     ],
   };
 }
@@ -252,4 +260,74 @@ function resetBuilderClassification(handle: SqliteHandle): void {
     UPDATE ${AIRCRAFT_REF_TABLE} SET manufacturer_redacted = NULL
     WHERE builder_cert_code IN ('1', '2');
   `);
+}
+
+/**
+ * From version 4 a rebuild records the rule it classified by and the generation
+ * it classified, and reads trust stored classification only while that record
+ * names the generation being served. An older release that rebuilds the index
+ * rewrites the classification columns and the generation but not this record.
+ * The table starts empty, so classification written before the upgrade is not
+ * trusted until the next rebuild.
+ *
+ * Version 4 also adds `model_redacted`, the model's classification beside the
+ * builder name's. It starts NULL, which withholds a builder-certification 1/2
+ * model until a rebuild classifies it. A store whose recorded version was set
+ * back below 4 runs this again over a table that already has the column.
+ */
+function addClassificationRecord(handle: SqliteHandle): void {
+  handle.exec(`
+    CREATE TABLE IF NOT EXISTS ${REGISTRY_CLASSIFICATION_TABLE} (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      rule INTEGER NOT NULL,
+      generation INTEGER NOT NULL
+    );
+  `);
+  const hasModelColumn = handle
+    .prepare(
+      `SELECT 1 FROM pragma_table_info('${AIRCRAFT_REF_TABLE}') WHERE name = 'model_redacted'`,
+    )
+    .get();
+  if (!hasModelColumn) {
+    handle.exec(`ALTER TABLE ${AIRCRAFT_REF_TABLE} ADD COLUMN model_redacted INTEGER;`);
+  }
+}
+
+/**
+ * Indexes for the cancellation search, one led by each filter column. The code,
+ * country and date indexes continue with the result order (cancel date newest
+ * first, then N-number; rowid follows in every index), so an exact code or a date
+ * range pages straight from its index and a prefix match sorts without reading
+ * the table. A serial matches few rows, so its index stays narrow.
+ */
+const CANCELLATION_SEARCH_INDEXES = {
+  idx_dereg_serial_nocase: '(serial_number COLLATE NOCASE)',
+  idx_dereg_mfr_mdl_code: '(mfr_mdl_code, cancel_date DESC, n_number)',
+  idx_dereg_export_country: '(export_country COLLATE NOCASE, cancel_date DESC, n_number)',
+  idx_dereg_cancel_date: '(cancel_date DESC, n_number)',
+} as const;
+
+/**
+ * Create the cancellation search indexes that are missing. Store migration 5 runs
+ * it, so a store that opens at version 3 or 4 builds them on that open with no
+ * rebuild; a rebuild runs it once the DEREG rows are loaded.
+ */
+export function addCancellationSearchIndexes(handle: SqliteHandle): void {
+  handle.exec(
+    Object.entries(CANCELLATION_SEARCH_INDEXES)
+      .map(([name, columns]) => `CREATE INDEX IF NOT EXISTS ${name} ON ${DEREG_TABLE} ${columns};`)
+      .join('\n'),
+  );
+}
+
+/**
+ * Drop the cancellation search indexes before a rebuild reloads DEREG: building
+ * them once over the loaded rows costs less than maintaining them per insert.
+ */
+export function dropCancellationSearchIndexes(handle: SqliteHandle): void {
+  handle.exec(
+    Object.keys(CANCELLATION_SEARCH_INDEXES)
+      .map((name) => `DROP INDEX IF EXISTS ${name};`)
+      .join('\n'),
+  );
 }

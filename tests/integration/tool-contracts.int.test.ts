@@ -24,7 +24,11 @@ import {
   initRegistryService,
   resetRegistryService,
 } from '@/services/registry/registry-service.js';
-import { buildFixtureDb, tempDbPath } from '../fixtures/build-fixture-db.js';
+import {
+  buildFixtureDb,
+  markClassificationCurrent,
+  tempDbPath,
+} from '../fixtures/build-fixture-db.js';
 import { makeZip } from '../fixtures/make-zip.js';
 
 const snapshotCalls = [
@@ -804,6 +808,85 @@ describe('error envelope on the wire', () => {
   });
 });
 
+describe('aircraftType codes and labels on the wire', () => {
+  /** Code-label pairs a caller needs to map a kind of aircraft to its code. */
+  const pairs = [
+    '1 Glider',
+    '4 Fixed-wing single-engine',
+    '6 Rotorcraft',
+    'H Hybrid Lift',
+    'O Other',
+  ];
+
+  it.each([
+    { definition: searchRegistrationsTool, filter: { state: 'WA' } },
+    { definition: searchAircraftTypesTool, filter: { query: 'cessna' } },
+  ])(
+    '$definition.name names every code with its label in the description, message and recovery',
+    async ({ definition, filter }) => {
+      const description = z.toJSONSchema(definition.input, { io: 'input' }).properties
+        ?.aircraftType as { description?: string } | undefined;
+      const result = await runToolContract(definition, {
+        ...filter,
+        aircraftType: 'Rotorcraft',
+        limit: 25,
+        offset: 0,
+      });
+      expect(result.isError).toBe(true);
+      const error = (result.structuredContent as { error: Record<string, unknown> }).error;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_aircraft_type' },
+      });
+      const hint = (error.data as { recovery?: { hint?: string } }).recovery?.hint;
+      const text = JSON.stringify(result.content);
+      for (const surface of [description?.description, error.message, hint, text]) {
+        for (const pair of pairs) expect(surface).toContain(pair);
+      }
+      for (const aircraftType of ['6', ' h ']) {
+        const accepted = await runToolContract(definition, { aircraftType, limit: 25, offset: 0 });
+        expect(accepted.isError, JSON.stringify(accepted.structuredContent)).not.toBe(true);
+      }
+    },
+  );
+});
+
+describe('registrant state on the wire', () => {
+  it('returns the stored state on both surfaces under redaction and omits a blank one', async () => {
+    const redacted = await runToolContract(lookupRegistrationTool, { nNumber: 'N12345' });
+    expect(redacted.isError, JSON.stringify(redacted.structuredContent)).not.toBe(true);
+    expect(redacted.structuredContent).toMatchObject({ state: 'WA', ownerRedacted: true });
+    expect(redacted.structuredContent).not.toHaveProperty('owner');
+    expect(JSON.stringify(redacted.content)).toContain('**Registrant state:** WA');
+    const sparse = await runToolContract(lookupRegistrationTool, { nNumber: 'N99SP' });
+    expect(sparse.isError, JSON.stringify(sparse.structuredContent)).not.toBe(true);
+    expect(sparse.structuredContent).not.toHaveProperty('state');
+    expect(JSON.stringify(sparse.content)).not.toContain('Registrant state');
+  });
+
+  it('matches owner.state with redaction off', async () => {
+    const path = await currentIndexPath();
+    await useService(false, path);
+    try {
+      const result = await runToolContract(lookupRegistrationTool, { nNumber: 'N-12345' });
+      expect(result.isError, JSON.stringify(result.structuredContent)).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        state: 'WA',
+        ownerRedacted: false,
+        owner: { state: 'WA' },
+      });
+    } finally {
+      await useService(true, path);
+    }
+  });
+
+  it('advertises state as an optional string on the lookup output', () => {
+    const schema = z.toJSONSchema(lookupRegistrationTool.output, { io: 'output' });
+    expect(schema.properties?.state).toMatchObject({ type: 'string' });
+    expect(schema.required).not.toContain('state');
+  });
+});
+
 /**
  * An unmatched Mode S search names what the address encodes. The decode table
  * lives in tests/services/mode-s.test.ts; these cases prove the wiring once per
@@ -1257,11 +1340,13 @@ describe('designator spellings on the wire', () => {
     await buildFixtureDb(designatorPath);
     await useService(true, designatorPath);
     const handle = await getRegistryService().mirrorInstance.raw();
+    markClassificationCurrent(handle);
     handle.exec(`
-      INSERT INTO aircraft_ref (code, mfr, model, builder_cert_code, manufacturer_redacted) VALUES
-        ('7101001', 'PIPER', 'PA-28-181', '0', 0),
-        ('0560008', 'JOHN SMITH', 'RV-8', '1', 1),
-        ('0560009', 'VANS AIRCRAFT', 'RV-8', '1', 0);
+      INSERT INTO aircraft_ref
+        (code, mfr, model, builder_cert_code, manufacturer_redacted, model_redacted) VALUES
+        ('7101001', 'PIPER', 'PA-28-181', '0', 0, 0),
+        ('0560008', 'JOHN SMITH', 'RV-8', '1', 1, 0),
+        ('0560009', 'VANS AIRCRAFT', 'RV-8', '1', 0, 0);
       INSERT INTO aircraft_ref_fts (code, mfr, model) VALUES
         ('7101001', 'PIPER', 'PA-28-181'),
         ('0560008', 'JOHN SMITH', 'RV-8'),
@@ -1320,5 +1405,397 @@ describe('designator spellings on the wire', () => {
     expect(schema.properties?.[field]).toMatchObject({
       description: expect.stringContaining(`up to ${DESIGNATOR_SPELLING_BUDGET} spelling variants`),
     });
+  });
+});
+
+const { searchCancellationsTool } = await import(
+  '@/mcp-server/tools/definitions/search-cancellations.tool.js'
+);
+
+toolContractSuite(searchCancellationsTool, {
+  success: [
+    {
+      name: 'returns cancellation rows with enrichment',
+      input: { serialNumber: '172S9001', limit: 25, offset: 0 },
+    },
+  ],
+  errors: [
+    {
+      name: 'returns the validation error envelope when filters are absent',
+      input: { limit: 25, offset: 0 },
+      code: JsonRpcErrorCode.ValidationError,
+      reason: 'no_filters',
+    },
+  ],
+});
+
+/**
+ * faa_search_cancellations through production argument and output parsing. The
+ * matching rules are tabled at the service seam, so each filter appears here once
+ * per side of its branch; the rest covers the declared reasons, the page
+ * boundaries, the advertised date inputs, and both response surfaces.
+ */
+describe('faa_search_cancellations on the wire', () => {
+  const page = (result: { structuredContent?: unknown }) =>
+    z
+      .object({
+        cancellations: z.array(z.object({ nNumber: z.string(), serialNumber: z.string() })),
+        totalCount: z.number(),
+        nextOffset: z.number().optional(),
+        notice: z.string().optional(),
+      })
+      .parse(result.structuredContent);
+  const ids = (result: { structuredContent?: unknown }) =>
+    page(result).cancellations.map(({ nNumber }) => nNumber);
+
+  it('carries every row field on both surfaces through production output parsing', async () => {
+    const result = await runToolContract(searchCancellationsTool, { exportCountry: 'china' });
+    expect(result.isError, surfaces(result)).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 1,
+      cancellations: [
+        {
+          nNumber: '613DR',
+          nNumberDisplay: 'N613DR',
+          cancelDate: '2018-01-01',
+          serialNumber: '172S9001',
+          manufacturerModelCode: '1500021',
+          make: 'SCHLEICHER',
+          model: 'ASK 21',
+          status: { code: 'A' },
+          exportCountry: 'CHINA PEOPLES REP',
+          yearManufactured: 1990,
+          modeSCodeHex: 'A84142',
+        },
+      ],
+    });
+    const content = JSON.stringify(result.content);
+    for (const rendered of [
+      'N613DR',
+      '2018-01-01',
+      '172S9001',
+      '1500021',
+      '1990 SCHLEICHER ASK 21',
+      '(A)',
+      'CHINA PEOPLES REP',
+      'A84142',
+    ]) {
+      expect(content).toContain(rendered);
+    }
+  });
+
+  it('wires each filter to the service, one case per side of each branch', async () => {
+    const search = (input: z.input<typeof searchCancellationsTool.input>) =>
+      runToolContract(searchCancellationsTool, input);
+    // Serial: padded and lowercase against the stored form; code: 5 characters span series, 7 match one.
+    expect(
+      ids(await search({ serialNumber: ' 172s9001 ', manufacturerModelCode: '20727' })),
+    ).toEqual(['611DR', '610DR', '612DR']);
+    expect(ids(await search({ manufacturerModelCode: '2072714' }))).toEqual(['404ER', '610DR']);
+    // Export country: a case-insensitive prefix of the destination, never the owner's country (621DR).
+    expect(ids(await search({ exportCountry: 'CANADA' }))).toEqual([
+      '619DR',
+      '620DR',
+      '620DR',
+      '610DR',
+      '622DR',
+    ]);
+    // Dates: a one-day range is inclusive on both ends, and an undated row never meets a bound.
+    expect(ids(await search({ cancelDateFrom: '2020-01-01', cancelDateTo: '2020-01-01' }))).toEqual(
+      ['619DR', '620DR', '620DR', '621DR'],
+    );
+    const bounded = ids(await search({ cancelDateTo: '2030-01-01' }));
+    expect(bounded).toHaveLength(9);
+    expect(bounded).not.toContain('612DR');
+    expect(bounded).not.toContain('622DR');
+  });
+
+  it.each([
+    ['no_filters', { serialNumber: ' ', cancelDateTo: '' }, 'exportCountry'],
+    ['invalid_code', { manufacturerModelCode: 'ABC' }, 'faa_search_aircraft_types'],
+    ['invalid_date', { cancelDateFrom: '2023-02-29' }, 'YYYY-MM-DD'],
+    [
+      'invalid_date_range',
+      { cancelDateFrom: '2021-01-01', cancelDateTo: '2020-12-31' },
+      'on or before cancelDateTo',
+    ],
+  ] as const)(
+    'returns %s with its declared recovery on both surfaces',
+    async (reason, input, hint) => {
+      const result = await runToolContract(searchCancellationsTool, input);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason, recovery: { hint: expect.stringContaining(hint) } },
+        },
+      });
+      const content = JSON.stringify(result.content);
+      expect(content).toContain(`reason ${reason}`);
+      expect(content).toContain('Recovery:');
+      expect(content).toContain(hint);
+    },
+  );
+
+  it.each(['2023-02-29', '2023-13-01', 'last tuesday'])(
+    'passes cancel date %j to the service, which returns invalid_date rather than an argument rejection',
+    async (date) => {
+      for (const field of ['cancelDateFrom', 'cancelDateTo'] as const) {
+        const result = await runToolContract(searchCancellationsTool, {
+          serialNumber: '172S9001',
+          [field]: date,
+        });
+        expect(result.structuredContent).toMatchObject({
+          error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_date' } },
+        });
+        expect(JSON.stringify(result.content)).toContain(`Invalid ${field}.`);
+      }
+    },
+  );
+
+  it('advertises each cancel-date bound as blank or a date, without a pattern', async () => {
+    // The projection tools/list publishes: the SDK reads ~standard.jsonSchema.input.
+    const advertised = z
+      .object({
+        properties: z.record(z.string(), z.unknown()),
+        required: z.array(z.string()).optional(),
+      })
+      .parse(
+        searchCancellationsTool.input['~standard'].jsonSchema.input({ target: 'draft-2020-12' }),
+      );
+    for (const field of ['cancelDateFrom', 'cancelDateTo']) {
+      const property = advertised.properties[field];
+      expect(property).toMatchObject({
+        description: expect.stringContaining('YYYY-MM-DD'),
+        anyOf: [
+          { type: 'string', const: '' },
+          { type: 'string', format: 'date' },
+        ],
+      });
+      expect(JSON.stringify(property)).not.toContain('pattern');
+      // A blank bound is unset: the call the schema admits succeeds.
+      const result = await runToolContract(searchCancellationsTool, {
+        exportCountry: 'canada',
+        [field]: '',
+      });
+      expect(result.isError, surfaces(result)).not.toBe(true);
+      expect(result.structuredContent).toMatchObject({ totalCount: 5 });
+    }
+    expect(advertised).not.toHaveProperty('required');
+  });
+
+  it('returns an empty page with a notice naming what to relax', async () => {
+    const result = await runToolContract(searchCancellationsTool, { serialNumber: 'NO-SUCH-SN' });
+    expect(result.isError, surfaces(result)).not.toBe(true);
+    const { cancellations, totalCount, notice } = page(result);
+    expect({ cancellations, totalCount }).toEqual({ cancellations: [], totalCount: 0 });
+    expect(notice).toContain('No cancellation rows matched');
+    expect(result.structuredContent).not.toHaveProperty('nextOffset');
+    expect(JSON.stringify(result.content)).toContain('No matching cancellations.');
+    expect(JSON.stringify(result.content)).toContain('No cancellation rows matched');
+  });
+
+  it('sends a code that matches nothing, in either length, to faa_search_aircraft_types', async () => {
+    // A make name of code length is a well-formed code that matches no row.
+    for (const manufacturerModelCode of ['CESSNA', 'CESSN']) {
+      const result = await runToolContract(searchCancellationsTool, { manufacturerModelCode });
+      expect(result.isError, surfaces(result)).not.toBe(true);
+      const { totalCount, notice } = page(result);
+      expect(totalCount, manufacturerModelCode).toBe(0);
+      expect(notice, manufacturerModelCode).toContain('faa_search_aircraft_types');
+      expect(JSON.stringify(result.content)).toContain('faa_search_aircraft_types');
+    }
+  });
+
+  it('discloses a clamped page size on both surfaces', async () => {
+    const result = await runToolContract(searchCancellationsTool, {
+      exportCountry: 'canada',
+      limit: 500,
+    });
+    expect(result.isError, surfaces(result)).not.toBe(true);
+    const { cancellations, totalCount, notice } = page(result);
+    expect(cancellations).toHaveLength(5);
+    expect(totalCount).toBe(5);
+    expect(notice).toContain('Requested limit 500; applied 200.');
+    expect(JSON.stringify(result.content)).toContain('Requested limit 500; applied 200.');
+  });
+
+  it('walks first, second and last pages by nextOffset, then reports an offset past the end', async () => {
+    const walk = async (offset: number) =>
+      page(
+        await runToolContract(searchCancellationsTool, {
+          exportCountry: 'canada',
+          limit: 2,
+          offset,
+        }),
+      );
+    const first = await walk(0);
+    expect(first).toMatchObject({ totalCount: 5, nextOffset: 2 });
+    expect(first.notice).toContain('offset: 2');
+    const second = await walk(first.nextOffset ?? Number.NaN);
+    expect(second).toMatchObject({ totalCount: 5, nextOffset: 4 });
+    const last = await walk(second.nextOffset ?? Number.NaN);
+    expect(last.cancellations).toHaveLength(1);
+    expect(last).not.toHaveProperty('nextOffset');
+    expect(
+      [first, second, last].flatMap(({ cancellations }) =>
+        cancellations.map(({ nNumber, serialNumber }) => `${nNumber}/${serialNumber}`),
+      ),
+    ).toEqual(['619DR/TIE-3', '620DR/TIE-1', '620DR/TIE-2', '610DR/172S9001', '622DR/UNDATED-1']);
+    const past = await walk(6);
+    expect(past).toMatchObject({ cancellations: [], totalCount: 5 });
+    expect(past.notice).toContain('past the end');
+  });
+
+  it('returns retryable mirror_loading while a refresh has not completed', async () => {
+    const handle = await getRegistryService().mirrorInstance.raw();
+    handle.exec(
+      "INSERT INTO registry_generation (id, owner, generation, loading) VALUES (1, 'test', 0, 1)",
+    );
+    try {
+      const result = await runToolContract(searchCancellationsTool, { serialNumber: '172S9001' });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: {
+            reason: 'mirror_loading',
+            retryable: true,
+            recovery: { hint: expect.stringContaining('mirror:refresh') },
+          },
+        },
+      });
+      expect(JSON.stringify(result.content)).toContain('mirror_loading');
+    } finally {
+      handle.exec('DELETE FROM registry_generation');
+    }
+  });
+});
+
+/**
+ * Models that name their registrant, classified by a real rebuild of their own
+ * index and read through every tool and the registration resource on both
+ * surfaces. The shared fixture service is restored afterwards.
+ */
+describe('aircraft model withheld by a rebuild', () => {
+  const modelPath = tempDbPath();
+  let sharedPath: string;
+  const registrant = /JANE|DOE/;
+
+  beforeAll(async () => {
+    sharedPath = await currentIndexPath();
+    await useService(true, modelPath);
+    const zip = makeZip([
+      { name: 'ENGINE.txt', data: Buffer.from('CODE,MFR,MODEL\n') },
+      { name: 'RESERVED.txt', data: Buffer.from('N-NUMBER\n') },
+      {
+        name: 'ACFTREF.txt',
+        data: Buffer.from(
+          [
+            'CODE,MFR,MODEL,TYPE-ACFT,BUILD-CERT-IND',
+            '056TEST,JANE Q DOE,JANE DOE SPECIAL,4,1',
+            '056TES2,JANE Q DOE,DOE ONE,4,1',
+            '056TES3,PUBLIC KIT WORKS,PK-1 SPECIAL,4,1',
+          ].join('\n'),
+        ),
+      },
+      {
+        name: 'DEREG.txt',
+        data: Buffer.from(
+          'N-NUMBER,MFR-MDL-CODE,NAME,CANCEL-DATE\n904ZZ,056TEST,EARLIER OWNER,20200615\n',
+        ),
+      },
+      {
+        name: 'MASTER.txt',
+        data: Buffer.from(
+          [
+            'N-NUMBER,MFR MDL CODE,NAME,TYPE REGISTRANT,STATE,MODE S CODE HEX,SERIAL NUMBER,KIT MODEL',
+            '901ZZ,056TEST,DOE JANE Q,1,WA,ABCDE1,SN901,JANE DOE SPECIAL',
+            '902ZZ,056TES2,DOE JANE Q,1,WA,ABCDE2,SN902,',
+            '903ZZ,056TES3,ROE RICHARD,1,OR,ABCDE3,SN903,',
+          ].join('\n'),
+        ),
+      },
+    ]);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(zip));
+    try {
+      await getRegistryService().mirrorInstance.runSync({ mode: 'init' });
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  afterAll(() => useService(true, sharedPath));
+
+  it('withholds the model and a repeated kit model from every surface with redaction on', async () => {
+    const lookup = await runToolContract(lookupRegistrationTool, { nNumber: 'N901ZZ' });
+    expect(lookup.isError, surfaces(lookup)).not.toBe(true);
+    expect(lookup.structuredContent).toMatchObject({
+      nNumber: '901ZZ',
+      manufacturerModelCode: '056TEST',
+      modeSCodeHex: 'ABCDE1',
+    });
+    for (const field of ['make', 'model', 'kitModel']) {
+      expect(lookup.structuredContent).not.toHaveProperty(field);
+    }
+    const resource = await registrationResource.handler(
+      { nNumber: '901ZZ' },
+      createMockContext({ errors: registrationResource.errors }),
+    );
+    expect(registrationResource.output?.parse(resource)).toMatchObject({ nNumber: '901ZZ' });
+    expect(resource).not.toHaveProperty('model');
+    expect(JSON.stringify(resource)).not.toMatch(registrant);
+    const type = await runToolContract(getAircraftTypeTool, { code: '056TEST' });
+    expect(type.structuredContent).toMatchObject({ code: '056TEST' });
+    expect(type.structuredContent).not.toHaveProperty('model');
+    const status = await runToolContract(getRegistrationStatusTool, { nNumber: 'N904ZZ' });
+    expect(status.structuredContent).toMatchObject({
+      recordType: 'deregistered',
+      manufacturerModelCode: '056TEST',
+      cancellations: [{ manufacturerModelCode: '056TEST' }],
+    });
+    expect(status.structuredContent).not.toHaveProperty('model');
+    for (const result of [lookup, type, status]) {
+      expect(surfaces(result)).not.toMatch(registrant);
+    }
+
+    for (const makeModel of ['jane doe', 'doe']) {
+      const hidden = await runToolContract(searchRegistrationsTool, { makeModel });
+      expect(hidden.structuredContent).toMatchObject({ totalCount: 0, registrations: [] });
+    }
+    const hiddenType = await runToolContract(searchAircraftTypesTool, { query: 'doe' });
+    expect(hiddenType.structuredContent).toMatchObject({ totalCount: 0, aircraftTypes: [] });
+    for (const [input, nNumber] of [
+      [{ manufacturerModelCode: '056TEST' }, '901ZZ'],
+      [{ serialNumber: 'SN902' }, '902ZZ'],
+    ] as const) {
+      const found = await runToolContract(searchRegistrationsTool, input);
+      expect(found.structuredContent).toMatchObject({
+        totalCount: 1,
+        registrations: [{ nNumber }],
+      });
+      expect(surfaces(found)).not.toMatch(registrant);
+    }
+    const browse = await runToolContract(searchAircraftTypesTool, { aircraftType: '4' });
+    expect(browse.structuredContent).toMatchObject({ totalCount: 3 });
+    expect(surfaces(browse)).toContain('PK-1 SPECIAL');
+    expect(surfaces(browse)).not.toMatch(registrant);
+  });
+
+  it('shows and matches the model with redaction off', async () => {
+    await useService(false, modelPath);
+    const lookup = await runToolContract(lookupRegistrationTool, { nNumber: 'N901ZZ' });
+    expect(lookup.structuredContent).toMatchObject({
+      model: 'JANE DOE SPECIAL',
+      kitModel: 'JANE DOE SPECIAL',
+    });
+    expect(JSON.stringify(lookup.content)).toContain('JANE DOE SPECIAL');
+    const status = await runToolContract(getRegistrationStatusTool, { nNumber: 'N904ZZ' });
+    expect(status.structuredContent).toMatchObject({ model: 'JANE DOE SPECIAL' });
+    expect(JSON.stringify(status.content)).toContain('JANE DOE SPECIAL');
+    const byModel = await runToolContract(searchRegistrationsTool, { makeModel: 'doe' });
+    expect(byModel.structuredContent).toMatchObject({ totalCount: 2 });
+    const types = await runToolContract(searchAircraftTypesTool, { query: 'doe' });
+    expect(types.structuredContent).toMatchObject({ totalCount: 2 });
+    expect(JSON.stringify(types.content)).toContain('DOE ONE');
   });
 });

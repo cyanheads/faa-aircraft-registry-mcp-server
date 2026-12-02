@@ -71,6 +71,20 @@ describe('faa_lookup_registration', () => {
     ).rejects.toMatchObject({ data: { reason: 'invalid_n_number' } });
   });
 
+  it('resolves the N- form like N12345', async () => {
+    const out = await lookupRegistrationTool.handler({ nNumber: 'n-12345' }, lookupCtx);
+    expect(out.nNumber).toBe('12345');
+  });
+
+  it('rejects a hyphen anywhere else, naming the accepted N- prefix', async () => {
+    await expect(
+      lookupRegistrationTool.handler({ nNumber: 'N12-345' }, lookupCtx),
+    ).rejects.toMatchObject({
+      data: { reason: 'invalid_n_number' },
+      message: expect.stringContaining('after an optional leading "N" or "N-":'),
+    });
+  });
+
   it('carries the declared recovery hint for a malformed N-number on the wire', async () => {
     const result = await runToolContract(lookupRegistrationTool, { nNumber: 'BANANA' });
     expect(result.isError).toBe(true);
@@ -121,6 +135,52 @@ describe('owner-PII redaction — format() surface', () => {
     const text = await renderedRecord();
     expect(text).toContain('ownerRedacted=false');
     expect(text).toContain('JOHN Q PUBLIC');
+  });
+});
+
+/**
+ * Search summaries return the registrant's state in both redaction modes, so the
+ * full record carries it too, beside the owner block rather than inside it.
+ */
+describe('registrant state on the registration record', () => {
+  afterAll(() => resetRegistryService());
+
+  const lookup = async (nNumber: string) => {
+    const out = await lookupRegistrationTool.handler({ nNumber }, lookupCtx);
+    const block = lookupRegistrationTool.format?.(out)[0];
+    return { out, text: block?.type === 'text' ? block.text : '' };
+  };
+
+  it('returns the state on the tool and the resource while the owner block stays withheld', async () => {
+    await initService(true);
+    const { out, text } = await lookup('N12345');
+    expect(out).toMatchObject({ state: 'WA', ownerRedacted: true });
+    expect(out).not.toHaveProperty('owner');
+    expect(text).toContain('**Registrant state:** WA');
+    for (const withheld of ['JOHN Q PUBLIC', '123 RUNWAY RD', 'SEATTLE', '98101', 'KING']) {
+      expect(text).not.toContain(withheld);
+    }
+    const resource = await registrationResource.handler(
+      { nNumber: 'N12345' },
+      { ...resourceCtx, uri: new URL('faa://registration/N12345') },
+    );
+    expect(resource).toMatchObject({ state: 'WA', ownerRedacted: true });
+    expect(resource).not.toHaveProperty('owner');
+  });
+
+  it('equals owner.state when redaction is off', async () => {
+    await initService(false);
+    const { out, text } = await lookup('N12345');
+    expect(out.state).toBe('WA');
+    expect(out.owner?.state).toBe('WA');
+    expect(text).toContain('**Registrant state:** WA');
+  });
+
+  it('omits the field on both surfaces when no state is stored', async () => {
+    await initService(true);
+    const { out, text } = await lookup('N99SP');
+    expect(out).not.toHaveProperty('state');
+    expect(text).not.toContain('Registrant state');
   });
 });
 
@@ -446,6 +506,25 @@ describe('faa_get_registration_status — flat discriminated output', () => {
       getRegistrationStatusTool.handler({ nNumber: 'BANANA' }, statusCtx),
     ).rejects.toMatchObject({ data: { reason: 'invalid_n_number' } });
   });
+
+  it('resolves the N- form and rejects a hyphen after the first digit', async () => {
+    const active = await getRegistrationStatusTool.handler({ nNumber: 'N - 12345' }, statusCtx);
+    expect(active).toMatchObject({ recordType: 'active', nNumber: '12345' });
+    await expect(
+      getRegistrationStatusTool.handler({ nNumber: '12-345' }, statusCtx),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_n_number' } });
+  });
+});
+
+describe('nNumber descriptions', () => {
+  it.each([
+    ['faa_lookup_registration', lookupRegistrationTool.input.shape.nNumber.description],
+    ['faa_get_registration_status', getRegistrationStatusTool.input.shape.nNumber.description],
+    ['faa://registration/{nNumber}', registrationResource.params?.shape.nNumber.description],
+  ])('%s names the optional N or N- before the 1–5 characters', (_, description) => {
+    expect(description).toContain('"N-12345"');
+    expect(description).toContain('an optional leading N or N-, then 1–5 characters');
+  });
 });
 
 /**
@@ -524,4 +603,172 @@ describe('faa://registration/{nNumber} resource', () => {
       ),
     ).rejects.toMatchObject({ data: { reason: 'invalid_n_number' } });
   });
+
+  it('resolves the N- form and rejects a doubled hyphen', async () => {
+    const out = await registrationResource.handler(
+      { nNumber: 'N-12345' },
+      { ...resourceCtx, uri: new URL('faa://registration/N-12345') },
+    );
+    expect(out.nNumber).toBe('12345');
+    await expect(
+      registrationResource.handler(
+        { nNumber: 'N--12345' },
+        { ...resourceCtx, uri: new URL('faa://registration/N--12345') },
+      ),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_n_number' } });
+  });
+});
+
+const { searchCancellationsTool } = await import(
+  '@/mcp-server/tools/definitions/search-cancellations.tool.js'
+);
+const { markClassificationCurrent } = await import('../fixtures/build-fixture-db.js');
+
+/**
+ * faa_search_cancellations through its handler and format(). The matching rules
+ * are tabled at the service seam; these prove the wiring: filters reach the
+ * service as sent, every row field reaches both surfaces, owner data reaches
+ * neither, and a row withholds the builder name exactly where
+ * faa_get_registration_status withholds it for the same cancellation.
+ */
+describe('faa_search_cancellations', () => {
+  type Filters = Omit<Parameters<typeof searchCancellationsTool.handler>[0], 'limit' | 'offset'>;
+  afterAll(() => resetRegistryService());
+
+  const search = async (filters: Filters) => {
+    const ctx = createMockContext({ errors: searchCancellationsTool.errors });
+    const out = await searchCancellationsTool.handler({ ...filters, limit: 25, offset: 0 }, ctx);
+    const block = searchCancellationsTool.format?.(out)[0];
+    return { out, enrichment: getEnrichment(ctx), text: block?.type === 'text' ? block.text : '' };
+  };
+
+  it('passes a padded lowercase serial to the service and renders every row field', async () => {
+    await initService(true);
+    const { out, enrichment, text } = await search({ serialNumber: ' 172s9001 ' });
+    expect(enrichment).toMatchObject({ totalCount: 4 });
+    expect(out.cancellations.map(({ nNumber }) => nNumber)).toEqual([
+      '611DR',
+      '610DR',
+      '613DR',
+      '612DR',
+    ]);
+    expect(out.cancellations[1]).toEqual({
+      nNumber: '610DR',
+      nNumberDisplay: 'N610DR',
+      cancelDate: '2019-03-04',
+      serialNumber: '172S9001',
+      manufacturerModelCode: '2072714',
+      make: 'CESSNA',
+      model: '172S',
+      status: { code: 'V', label: 'Valid registration' },
+      exportCountry: 'CANADA',
+      yearManufactured: 2001,
+      modeSCodeHex: 'A80B1C',
+    });
+    expect(text).toContain('### N610DR (N-number: 610DR) — 2001 CESSNA 172S');
+    for (const rendered of [
+      'Cancelled: 2019-03-04',
+      'Serial: 172S9001',
+      'Mfr/model code: 2072714',
+      'Export country: CANADA',
+      'Status recorded at cancellation: Valid registration (V)',
+      'Mode S: A80B1C',
+    ]) {
+      expect(text).toContain(rendered);
+    }
+    // FAA blank year 0 and an unreferenced code stay absent rather than rendered.
+    expect(out.cancellations[0]).not.toHaveProperty('yearManufactured');
+    expect(text).toContain('### N611DR (N-number: 611DR) — CESSNA 172S\n');
+    expect(out.cancellations[3]).not.toHaveProperty('cancelDate');
+    expect(out.cancellations[3]).not.toHaveProperty('make');
+    expect(text).toContain('### N612DR (N-number: 612DR)\n');
+  });
+
+  it('renders each row status as faa_get_registration_status renders the same cancellation', async () => {
+    await initService(true);
+    const { out, text } = await search({ serialNumber: '172S9001' });
+    expect(out.cancellations).toHaveLength(4);
+    for (const row of out.cancellations) {
+      const status = await getRegistrationStatusTool.handler(
+        { nNumber: row.nNumberDisplay },
+        statusCtx,
+      );
+      const block = getRegistrationStatusTool.format?.(status)[0];
+      const statusText = block?.type === 'text' ? block.text : '';
+      const line = statusText
+        .split('\n')
+        .find((l) => l.startsWith('**Status recorded at cancellation:** '));
+      expect(line, row.nNumber).toBeDefined();
+      const value = line?.slice('**Status recorded at cancellation:** '.length) ?? '';
+      expect(value, row.nNumber).not.toBe('');
+      expect(text, row.nNumber).toContain(`Status recorded at cancellation: ${value}`);
+    }
+    expect(text).toContain('Status recorded at cancellation: Valid registration (V)');
+  });
+
+  it('lets the service reject a call whose filters are all blank', async () => {
+    await initService(true);
+    await expect(
+      search({ serialNumber: ' ', exportCountry: '', cancelDateFrom: '\t' }),
+    ).rejects.toMatchObject({ data: { reason: 'no_filters' } });
+  });
+
+  it.each([true, false])(
+    'returns and renders no owner name or address with redaction %s',
+    async (redact) => {
+      await initService(redact);
+      for (const filters of [
+        { serialNumber: '172S9001' },
+        { exportCountry: 'canada' },
+        { manufacturerModelCode: '20727' },
+        { cancelDateTo: '2030-01-01' },
+      ]) {
+        const { out, text } = await search(filters);
+        expect(out.cancellations.length, JSON.stringify(filters)).toBeGreaterThan(0);
+        const surfaces = `${JSON.stringify(out)}\n${text}`;
+        for (const pii of [
+          'OWNER',
+          'PRIVATE',
+          'PHYSICAL',
+          'OLD RAMP',
+          'UNIT 4',
+          'BLDG 9',
+          'RENTON',
+          '97001',
+          '98057',
+        ]) {
+          expect(surfaces, `${JSON.stringify(filters)} → ${pii}`).not.toContain(pii);
+        }
+      }
+    },
+  );
+
+  it.each([
+    { redact: true, current: false, shown: false },
+    { redact: true, current: true, shown: true },
+    { redact: false, current: false, shown: true },
+  ])(
+    'withholds a builder name exactly where the status tool does: %j',
+    async ({ redact, current, shown }) => {
+      await initService(redact);
+      const handle = await getRegistryService().mirrorInstance.raw();
+      handle.exec("UPDATE aircraft_ref SET builder_cert_code = '1' WHERE code = '1234567'");
+      if (current) markClassificationCurrent(handle);
+
+      const { out, text } = await search({ serialNumber: 'SPX-1' });
+      const status = await getRegistrationStatusTool.handler({ nNumber: 'N614DR' }, statusCtx);
+      const block = getRegistrationStatusTool.format?.(status)[0];
+      const statusText = block?.type === 'text' ? block.text : '';
+      const [row] = out.cancellations;
+      const [history] = status.cancellations ?? [];
+      expect(row).toMatchObject({ nNumber: '614DR', serialNumber: 'SPX-1' });
+      expect({ make: row?.make, model: row?.model }).toEqual({
+        make: history?.make,
+        model: history?.model,
+      });
+      expect(row?.make === 'SPARSE AERO').toBe(shown);
+      expect(text.includes('SPARSE AERO')).toBe(shown);
+      expect(statusText.includes('SPARSE AERO')).toBe(shown);
+    },
+  );
 });

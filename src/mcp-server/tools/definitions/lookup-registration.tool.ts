@@ -1,10 +1,10 @@
 /**
  * @fileoverview faa_lookup_registration — the 80% tool. Decodes one N-number to
  * its full pre-joined active record: aircraft make/model, engine, year,
- * registration + airworthiness status, Mode S code, and (when redaction is off)
- * registered owner. One call resolves the MASTER→ACFTREF→ENGINE join and decodes
- * every coded field. A known-but-inactive number not-founds here with a pointer
- * to faa_get_registration_status.
+ * registration + airworthiness status, Mode S code, registrant state, and (when
+ * redaction is off) registered owner. One call resolves the MASTER→ACFTREF→ENGINE
+ * join and decodes every coded field. A known-but-inactive number not-founds here
+ * with a pointer to faa_get_registration_status.
  * @module mcp-server/tools/definitions/lookup-registration.tool
  */
 
@@ -18,7 +18,7 @@ import { formatRegistrationRecord, registrationRecordSchema } from './_schemas.j
 export const lookupRegistrationTool = tool('faa_lookup_registration', {
   title: 'faa-aircraft-registry-mcp-server: lookup registration',
   description:
-    'Decode one US civil aircraft N-number to its full registration record — aircraft make/model, engine, year manufactured, airworthiness, registration status, Mode S (ICAO 24-bit) code, and registered owner (when owner-PII redaction is off). Accepts "N12345" or "12345" (the leading N is optional). Returns ownerRedacted: true when owner details were withheld. A number that is known but inactive (deregistered or reserved) is not found here — use faa_get_registration_status for its current state.',
+    'Decode one US civil aircraft N-number to its full registration record — aircraft make/model, engine, year manufactured, airworthiness, registration status, Mode S (ICAO 24-bit) code, registrant state, and registered owner (when owner-PII redaction is off). Accepts "N12345", "N-12345" or "12345" (the leading N or N- is optional). Returns ownerRedacted: true when owner details were withheld; the registrant state is returned either way. A number that is known but inactive (deregistered or reserved) is not found here — use faa_get_registration_status for its current state.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({
@@ -26,7 +26,7 @@ export const lookupRegistrationTool = tool('faa_lookup_registration', {
       .string()
       .min(1)
       .describe(
-        'US registration N-number to decode. Accepts "N12345" or "12345" (leading N optional). Shape: 1–5 characters — a leading digit 1–9, then digits, optionally ending in 1–2 letters (I and O are unused).',
+        'US registration N-number to decode. Accepts "N12345", "N-12345" or "12345": an optional leading N or N-, then 1–5 characters — a leading digit 1–9, then digits, optionally ending in 1–2 letters (I and O are unused).',
       ),
   }),
 
@@ -48,9 +48,9 @@ export const lookupRegistrationTool = tool('faa_lookup_registration', {
       // Raised in registry-service's shared N-number gate, not in this handler.
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The input is not a structurally valid N-number (after the optional leading "N": 1–5 characters, a leading digit 1–9, then digits, optionally 1–2 trailing letters; I and O are unused).',
+      when: 'The input is not a structurally valid N-number (after an optional leading "N" or "N-": 1–5 characters, a leading digit 1–9, then digits, optionally 1–2 trailing letters; I and O are unused).',
       recovery:
-        'Supply a valid N-number such as "N172SP" or "N12345" (leading N optional), or use faa_search_registrations to find one by make/model, state, or Mode S code.',
+        'Supply a valid N-number such as "N172SP", "N-172SP" or "N12345" (leading N or N- optional), or use faa_search_registrations to find one by make/model, state, or Mode S code.',
     },
   ],
 

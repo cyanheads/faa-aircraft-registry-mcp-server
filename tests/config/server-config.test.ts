@@ -9,6 +9,8 @@
  * @module tests/config/server-config.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_DATABASE_URL,
@@ -115,5 +117,65 @@ describe('FAA_CLAMP_LIMITS', () => {
   it('rejects malformed values', () => {
     vi.stubEnv('FAA_CLAMP_LIMITS', 'sometimes');
     expect(() => getServerConfig()).toThrow(/clampLimits|FAA_CLAMP_LIMITS/);
+  });
+});
+
+/**
+ * The search `limit` schema and the clamp both follow FAA_CLAMP_LIMITS. Each case
+ * imports fresh module copies, so the schema resolves against the env it stubs.
+ */
+describe('FAA_CLAMP_LIMITS — search limit contract', () => {
+  async function freshSearch() {
+    vi.resetModules();
+    const [{ searchRegistrationsTool }, { applySearchLimit }] = await Promise.all([
+      import('@/mcp-server/tools/definitions/search-registrations.tool.js'),
+      import('@/mcp-server/tools/definitions/_search-page.js'),
+    ]);
+    const limit = searchRegistrationsTool.input.shape.limit;
+    const advertised = z.toJSONSchema(searchRegistrationsTool.input, { io: 'input' }).properties
+      ?.limit;
+    const clamp = (requested: number) =>
+      applySearchLimit(createMockContext(), 'faa_search_registrations', requested);
+    return { limit, advertised, clamp };
+  }
+
+  it('advertises no maximum and clamps an oversized limit by default', async () => {
+    vi.stubEnv('FAA_CLAMP_LIMITS', undefined);
+    const { limit, advertised, clamp } = await freshSearch();
+    expect(advertised).toMatchObject({ type: 'integer', minimum: 1, default: 25 });
+    expect(advertised).not.toHaveProperty('maximum');
+    expect(limit.parse(500)).toBe(500);
+    expect(clamp(500)).toEqual({ limit: 200, notice: 'Requested limit 500; applied 200.' });
+    expect(clamp(200)).toEqual({ limit: 200 });
+  });
+
+  it('advertises and enforces the 200 ceiling with false', async () => {
+    vi.stubEnv('FAA_CLAMP_LIMITS', 'false');
+    const { limit, advertised, clamp } = await freshSearch();
+    expect(advertised).toMatchObject({
+      type: 'integer',
+      minimum: 1,
+      maximum: 200,
+      default: 25,
+      description: 'Page size from 1 to 200 (default 25).',
+    });
+    expect(limit.safeParse(201).success).toBe(false);
+    expect(clamp(200)).toEqual({ limit: 200 });
+  });
+
+  it.each([
+    ['FAA_CLAMP_LIMITS', 'maybe'],
+    ['FAA_DATABASE_URL', 'not-a-url'],
+  ])('imports every definition without reading a malformed %s', async (name, value) => {
+    vi.stubEnv(name, value);
+    vi.resetModules();
+    const [{ allToolDefinitions }, { allResourceDefinitions }] = await Promise.all([
+      import('@/mcp-server/tools/definitions/index.js'),
+      import('@/mcp-server/resources/definitions/index.js'),
+    ]);
+    expect(allToolDefinitions.length).toBeGreaterThan(0);
+    expect(allResourceDefinitions.length).toBeGreaterThan(0);
+    // The value still fails, at the first read: setup() in production.
+    expect(() => getServerConfig()).toThrow(name);
   });
 });
