@@ -2,7 +2,7 @@
 
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import type { SqliteHandle, SqlValue } from '@cyanheads/mcp-ts-core/mirror';
-import { CLASSIFICATION_RULE } from './ingest.js';
+import { CLASSIFICATION_RULE } from './builder-classification.js';
 import { cleanField, normalizeExactFilter, toFtsMatch } from './normalize.js';
 import {
   AIRCRAFT_REF_FTS,
@@ -277,6 +277,7 @@ function serialNumberMatch(
 export function cancellationColumns(redact: boolean): string {
   return `d.n_number, d.cancel_date, d.serial_number, d.mfr_mdl_code, d.status_code,
     d.export_country, d.year_mfr, d.mode_s_code_hex,
+    d.cert_issue_date, d.airworthiness_date, d.airworthiness_class_code,
     ${visibleModel('ref.model', redact)} AS visible_model,
     ${visibleManufacturer('ref.mfr', redact)} AS visible_make`;
 }

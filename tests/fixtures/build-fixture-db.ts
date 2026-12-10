@@ -12,7 +12,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type SqliteHandle, sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
-import { CLASSIFICATION_RULE } from '@/services/registry/ingest.js';
+import { CLASSIFICATION_RULE } from '@/services/registry/builder-classification.js';
 import {
   REGISTRY_CLASSIFICATION_TABLE,
   REGISTRY_GENERATION_TABLE,

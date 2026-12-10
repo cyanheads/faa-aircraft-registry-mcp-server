@@ -56,7 +56,7 @@ export function registrationStoreSpec(path: string): SqliteMirrorStoreSpec {
     path,
     table: REGISTRATION_TABLE,
     primaryKey: 'n_number',
-    version: 5,
+    version: 6,
     columns: {
       n_number: 'TEXT',
       serial_number: 'TEXT',
@@ -112,6 +112,7 @@ export function registrationStoreSpec(path: string): SqliteMirrorStoreSpec {
       { version: 3, up: resetBuilderClassification },
       { version: 4, up: addClassificationRecord },
       { version: 5, up: addCancellationSearchIndexes },
+      { version: 6, up: addCancellationCertificateColumns },
     ],
   };
 }
@@ -330,4 +331,13 @@ export function dropCancellationSearchIndexes(handle: SqliteHandle): void {
       .map((name) => `DROP INDEX IF EXISTS ${name};`)
       .join('\n'),
   );
+}
+
+/** Store the certificate metadata from each DEREG row on the next refresh. */
+function addCancellationCertificateColumns(handle: SqliteHandle): void {
+  handle.exec(`
+    ALTER TABLE ${DEREG_TABLE} ADD COLUMN cert_issue_date TEXT;
+    ALTER TABLE ${DEREG_TABLE} ADD COLUMN airworthiness_date TEXT;
+    ALTER TABLE ${DEREG_TABLE} ADD COLUMN airworthiness_class_code TEXT;
+  `);
 }

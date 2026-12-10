@@ -345,9 +345,11 @@ export class RegistryService {
 
     const latest = history[0];
     if (latest) {
+      const { airworthinessClass, airworthinessDate, certIssueDate, ...latestStatus } =
+        this.toCancellationRecord(latest);
       return compact<Extract<RegistrationStatusResult, { recordType: 'deregistered' }>>({
         ...current,
-        ...cancellations[0],
+        ...latestStatus,
         recordType: 'deregistered',
         modeSCodeHex: str(latest, 'mode_s_code_hex'),
         yearManufactured: numZeroAsBlank(latest, 'year_mfr'),
@@ -471,6 +473,8 @@ export class RegistryService {
       serialNumber: str(row, 'serial_number'),
       engineManufacturerModelCode: str(row, 'eng_mfr_mdl_code'),
       airworthinessClass: coded(str(row, 'airworthiness_class_code'), decodeAirworthinessClass),
+      certIssueDate: str(row, 'cert_issue_date'),
+      expirationDate: str(row, 'expiration_date'),
       ownerName: this.redactOwnerPii ? undefined : str(row, 'owner_name'),
     });
   }
@@ -513,7 +517,10 @@ export class RegistryService {
   /** Map a `cancellationColumns` row to one status-history entry. */
   private toCancellationRecord(row: Row): CancellationRecord {
     return compact<CancellationRecord>({
+      airworthinessClass: coded(str(row, 'airworthiness_class_code'), decodeAirworthinessClass),
+      airworthinessDate: str(row, 'airworthiness_date'),
       cancelDate: str(row, 'cancel_date'),
+      certIssueDate: str(row, 'cert_issue_date'),
       serialNumber: str(row, 'serial_number'),
       manufacturerModelCode: str(row, 'mfr_mdl_code'),
       make: str(row, 'visible_make'),

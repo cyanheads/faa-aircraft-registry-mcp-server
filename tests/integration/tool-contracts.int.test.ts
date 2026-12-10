@@ -17,6 +17,7 @@ import { getRegistrationStatusTool } from '@/mcp-server/tools/definitions/get-re
 import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { lookupRegistrationTool } from '@/mcp-server/tools/definitions/lookup-registration.tool.js';
 import { searchAircraftTypesTool } from '@/mcp-server/tools/definitions/search-aircraft-types.tool.js';
+import { searchCancellationsTool } from '@/mcp-server/tools/definitions/search-cancellations.tool.js';
 import { searchRegistrationsTool } from '@/mcp-server/tools/definitions/search-registrations.tool.js';
 import { DESIGNATOR_SPELLING_BUDGET } from '@/services/registry/normalize.js';
 import {
@@ -284,6 +285,82 @@ it('finds a serial by itself and retains its exact stored form on both surfaces'
   expect(JSON.stringify(result.content)).toContain('Serial: 172S0001');
   const prefix = await runToolContract(searchRegistrationsTool, { serialNumber: '172S' });
   expect(prefix.structuredContent).toMatchObject({ totalCount: 0, registrations: [] });
+});
+
+it('renders optional registration search dates on both surfaces, matching lookup', async () => {
+  const lookup = await runToolContract(lookupRegistrationTool, { nNumber: 'N12345' });
+  const dates = { certIssueDate: '2008-06-01', expirationDate: '2026-01-31' };
+  expect(lookup.structuredContent).toMatchObject(dates);
+  const search = await runToolContract(searchRegistrationsTool, { serialNumber: '172S0001' });
+  expect(search.structuredContent).toMatchObject({ registrations: [dates] });
+  expect(JSON.stringify(search.content)).toContain('Certificate issued: 2008-06-01');
+  expect(JSON.stringify(search.content)).toContain('Expires: 2026-01-31');
+
+  const handle = await getRegistryService().mirrorInstance.raw();
+  handle.exec("UPDATE registration SET cert_issue_date = NULL WHERE n_number = '5RP'");
+  try {
+    const sparse = await runToolContract(searchRegistrationsTool, { serialNumber: 'SN-5RP' });
+    const { registrations } = z
+      .object({ registrations: z.array(z.record(z.string(), z.unknown())) })
+      .parse(sparse.structuredContent);
+    expect(registrations[0]).not.toHaveProperty('certIssueDate');
+    expect(registrations[0]).toHaveProperty('expirationDate', '2027-12-31');
+    expect(JSON.stringify(sparse.content)).toContain('Expires: 2027-12-31');
+    expect(JSON.stringify(sparse.content)).not.toContain('Certificate issued');
+  } finally {
+    handle.exec("UPDATE registration SET cert_issue_date = '2015-03-01' WHERE n_number = '5RP'");
+  }
+});
+
+it('renders certification facts on cancellation search and each corresponding history row', async () => {
+  const handle = await getRegistryService().mirrorInstance.raw();
+  handle.exec(`
+    INSERT INTO dereg
+      (n_number, serial_number, cancel_date, cert_issue_date, airworthiness_date, airworthiness_class_code)
+    VALUES
+      ('789DR', 'TEST-CERT-DATES', '2025-12-15', '2025-03-05', '2025-12-03', '1'),
+      ('789DR', 'TEST-CERT-DATES', '2024-12-15', NULL, '2024-12-03', '0'),
+      ('789DR', 'TEST-CERT-DATES', '2023-12-15', NULL, NULL, NULL)
+  `);
+  try {
+    const expected = [
+      {
+        cancelDate: '2025-12-15',
+        certIssueDate: '2025-03-05',
+        airworthinessDate: '2025-12-03',
+        airworthinessClass: { code: '1', label: 'Standard' },
+      },
+      {
+        cancelDate: '2024-12-15',
+        airworthinessDate: '2024-12-03',
+        airworthinessClass: { code: '0' },
+      },
+      { cancelDate: '2023-12-15' },
+    ];
+    const status = await runToolContract(getRegistrationStatusTool, { nNumber: '789DR' });
+    const search = await runToolContract(searchCancellationsTool, {
+      serialNumber: 'TEST-CERT-DATES',
+    });
+    for (const result of [status, search]) {
+      expect(result.structuredContent).toMatchObject({ cancellations: expected });
+      const { cancellations } = z
+        .object({ cancellations: z.array(z.record(z.string(), z.unknown())) })
+        .parse(result.structuredContent);
+      expect(cancellations[1]).not.toHaveProperty('certIssueDate');
+      expect(cancellations[1]?.airworthinessClass).toEqual({ code: '0' });
+      for (const field of ['certIssueDate', 'airworthinessDate', 'airworthinessClass']) {
+        expect(cancellations[2]).not.toHaveProperty(field);
+      }
+      const content = JSON.stringify(result.content);
+      for (const text of ['2025-03-05', '2025-12-03', '2024-12-03', 'Standard (1)']) {
+        expect(content).toContain(text);
+      }
+      expect(content).toMatch(/Airworthiness class:(?:\*\*)? 0\b/);
+    }
+    expect(status.structuredContent).not.toHaveProperty('certIssueDate');
+  } finally {
+    handle.exec("DELETE FROM dereg WHERE serial_number = 'TEST-CERT-DATES'");
+  }
 });
 
 it('renders the latest DEREG fields and every ordered cancellation row', async () => {
@@ -1407,10 +1484,6 @@ describe('designator spellings on the wire', () => {
     });
   });
 });
-
-const { searchCancellationsTool } = await import(
-  '@/mcp-server/tools/definitions/search-cancellations.tool.js'
-);
 
 toolContractSuite(searchCancellationsTool, {
   success: [

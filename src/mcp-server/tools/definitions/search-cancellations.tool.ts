@@ -193,6 +193,12 @@ export const searchCancellationsTool = tool('faa_search_cancellations', {
       );
       const facts: string[] = [];
       if (c.cancelDate) facts.push(`Cancelled: ${escapeMarkdownInline(c.cancelDate)}`);
+      if (c.certIssueDate)
+        facts.push(`Certificate issued: ${escapeMarkdownInline(c.certIssueDate)}`);
+      if (c.airworthinessDate)
+        facts.push(`Airworthiness date: ${escapeMarkdownInline(c.airworthinessDate)}`);
+      if (c.airworthinessClass)
+        facts.push(`Airworthiness class: ${codedText(c.airworthinessClass)}`);
       if (c.serialNumber) facts.push(`Serial: ${escapeMarkdownInline(c.serialNumber)}`);
       if (c.manufacturerModelCode)
         facts.push(`Mfr/model code: ${escapeMarkdownInline(c.manufacturerModelCode)}`);

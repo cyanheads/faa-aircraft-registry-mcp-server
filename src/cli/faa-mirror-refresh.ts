@@ -8,17 +8,6 @@
  * @module cli/faa-mirror-refresh
  */
 
-import { logger } from '@cyanheads/mcp-ts-core/utils';
-import { getMirror, initCliLogging } from './_mirror-context.js';
+import { runMirrorWriter } from './_run-mirror-writer.js';
 
-await initCliLogging();
-const mirror = getMirror();
-logger.info('Starting FAA registry mirror refresh');
-
-const result = await mirror.runSync({ mode: 'refresh', signal: AbortSignal.timeout(3_600_000) });
-
-logger.info(
-  `FAA registry mirror refresh complete: ${result.recordsApplied} records applied (total ${result.total}).`,
-);
-await mirror.close();
-process.exit(0);
+await runMirrorWriter('refresh');

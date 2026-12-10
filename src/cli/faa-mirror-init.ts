@@ -8,18 +8,6 @@
  * @module cli/faa-mirror-init
  */
 
-import { logger } from '@cyanheads/mcp-ts-core/utils';
-import { getMirror, initCliLogging } from './_mirror-context.js';
+import { runMirrorWriter } from './_run-mirror-writer.js';
 
-await initCliLogging();
-const mirror = getMirror();
-logger.info('Starting FAA registry mirror init (full build)');
-
-// A full FAA build is well under an hour; cap the run so a hung download aborts.
-const result = await mirror.runSync({ mode: 'init', signal: AbortSignal.timeout(3_600_000) });
-
-logger.info(
-  `FAA registry mirror init complete: ${result.recordsApplied} records applied across ${result.pagesFetched} pages (total ${result.total}).`,
-);
-await mirror.close();
-process.exit(0);
+await runMirrorWriter('init');

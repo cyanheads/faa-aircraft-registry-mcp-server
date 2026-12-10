@@ -13,7 +13,7 @@
 import { type Mirror, sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { CLASSIFICATION_RULE } from '@/services/registry/ingest.js';
+import { CLASSIFICATION_RULE } from '@/services/registry/builder-classification.js';
 import { createRegistryMirror } from '@/services/registry/registry-mirror.js';
 import { RegistryService } from '@/services/registry/registry-service.js';
 import { withRegistrySnapshot } from '@/services/registry/registry-snapshot.js';
@@ -44,8 +44,11 @@ function masterTxt(): string {
 /** DEREG with a known row, then filler past a batch. */
 function deregTxt(): string {
   const header =
-    'N-NUMBER,SERIAL NUMBER,MFR MDL CODE,STATUS CODE,CANCEL DATE,MODE S CODE HEX,NAME,CITY,STATE';
-  const rows = ['90001,DSN1,2072714,22,20200615,DEAD01,FORMER OWNER,RENTON,WA'];
+    'N-NUMBER,SERIAL NUMBER,MFR MDL CODE,STATUS CODE,CANCEL DATE,MODE S CODE HEX,NAME,CITY,STATE,CERT-ISSUE-DATE,AIR-WORTH-DATE,CERTIFICATION';
+  const rows = [
+    '90001,DSN1,2072714,22,20200615,DEAD01,FORMER OWNER,RENTON,WA,20190305,20181203,1T',
+    '89999,SPARSE,2072714,22,20200615,DEAD02,FORMER OWNER,RENTON,WA,,20181020,0',
+  ];
   for (let i = rows.length; i < OVER_ONE_PAGE - 1; i++) {
     rows.push(
       `${90000 + i},DSN${i},2072714,22,20200615,C${String(i).padStart(5, '0')},GONE ${i},KENT,WA`,
@@ -124,6 +127,28 @@ describe('FAA mirror rebuild', () => {
       .get('90001');
     expect(row?.owner_name).toBe('FORMER OWNER');
     expect(row?.cancel_date).toBe('2020-06-15'); // FAA YYYYMMDD → ISO
+  });
+
+  it('ingests cancellation dates and the class from the published DEREG headers', async () => {
+    const handle = await mirror.raw();
+    const read = handle.prepare(
+      'SELECT cert_issue_date, airworthiness_date, airworthiness_class_code FROM dereg WHERE n_number = ?',
+    );
+    expect(read.get('90001')).toEqual({
+      cert_issue_date: '2019-03-05',
+      airworthiness_date: '2018-12-03',
+      airworthiness_class_code: '1',
+    });
+    expect(read.get('89999')).toEqual({
+      cert_issue_date: null,
+      airworthiness_date: '2018-10-20',
+      airworthiness_class_code: '0',
+    });
+    expect(read.get('95001')).toEqual({
+      cert_issue_date: null,
+      airworthiness_date: null,
+      airworthiness_class_code: null,
+    });
   });
 
   it('leaves the cancellation search indexes on dereg after an init and a refresh', async () => {
@@ -681,6 +706,9 @@ describe('index built before word-set classification', () => {
       const old = await builder.raw();
       old.exec(`
         UPDATE aircraft_ref SET manufacturer_redacted = 0;
+        ALTER TABLE dereg DROP COLUMN cert_issue_date;
+        ALTER TABLE dereg DROP COLUMN airworthiness_date;
+        ALTER TABLE dereg DROP COLUMN airworthiness_class_code;
         DELETE FROM schema_version;
         INSERT INTO schema_version (version, applied_at) VALUES (2, '2026-11-13T00:00:00Z');
       `);

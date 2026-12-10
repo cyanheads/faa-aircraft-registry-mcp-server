@@ -1,6 +1,6 @@
 # faa-aircraft-registry-mcp-server - Directory Structure
 
-Generated on: 2026-12-02 14:07:30
+Generated on: 2026-12-10 10:06:55
 
 ```text
 faa-aircraft-registry-mcp-server/
@@ -143,6 +143,7 @@ faa-aircraft-registry-mcp-server/
 ├── src/
 │   ├── cli/
 │   │   ├── _mirror-context.ts
+│   │   ├── _run-mirror-writer.ts
 │   │   ├── faa-mirror-init.ts
 │   │   ├── faa-mirror-refresh.ts
 │   │   └── faa-mirror-verify.ts
@@ -170,6 +171,7 @@ faa-aircraft-registry-mcp-server/
 │   │   └── _mirror-errors.ts
 │   ├── services/
 │   │   └── registry/
+│   │       ├── builder-classification.ts
 │   │       ├── csv.ts
 │   │       ├── decode.ts
 │   │       ├── ingest.ts
@@ -190,8 +192,10 @@ faa-aircraft-registry-mcp-server/
 │   ├── fixtures/
 │   │   ├── build-fixture-db.ts
 │   │   ├── make-zip.ts
+│   │   ├── signal-mirror-writer.ts
 │   │   └── stdio-client.ts
 │   ├── integration/
+│   │   ├── builder-classification.int.test.ts
 │   │   ├── startup.int.test.ts
 │   │   └── tool-contracts.int.test.ts
 │   ├── package/

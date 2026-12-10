@@ -24,6 +24,7 @@
  * @module services/registry/ingest
  */
 
+import { setImmediate } from 'node:timers/promises';
 import { conflict } from '@cyanheads/mcp-ts-core/errors';
 import type {
   MirrorRow,
@@ -33,6 +34,13 @@ import type {
   SyncPage,
 } from '@cyanheads/mcp-ts-core/mirror';
 import { logger } from '@cyanheads/mcp-ts-core/utils';
+import {
+  type BuilderClassification,
+  CLASSIFICATION_RULE,
+  classifyRegistrantNames,
+  coOwnerNames,
+  modelWithheld,
+} from './builder-classification.js';
 import { type CsvRow, parseCsv } from './csv.js';
 import { cleanField, normalizeNNumber, parseFaaDate, parseIntField } from './normalize.js';
 import {
@@ -56,13 +64,6 @@ const MASTER_PARTS = [
 ] as const;
 /** Rows per yielded mirror page — bounds the per-transaction batch. */
 const PAGE_SIZE = 5000;
-/**
- * The rule set registrant classification applies, written to the classification
- * record with each rebuild. Bump it with any change to what classification
- * withholds or publishes: an index whose record names another rule withholds
- * builder-certification 1/2 names and models until this release rebuilds it.
- */
-export const CLASSIFICATION_RULE = 3;
 
 /** Reject incomplete snapshot layouts from directory metadata before any database writes. */
 function validateArchiveManifest(archive: ZipArchive): readonly [string, ...string[]] {
@@ -90,18 +91,18 @@ interface EngineRef {
 }
 
 /** A minimal aircraft reference, kept in memory for the MASTER join. */
-interface AircraftRef {
+interface AircraftRef extends BuilderClassification {
   aircraftTypeCode: string | undefined;
-  builderCertCode: string | undefined;
   engineTypeCode: string | undefined;
-  manufacturerMatch?: 'owner' | 'organization';
-  mfr: string | undefined;
-  model: string | undefined;
-  /** A registrant, co-owner or DEREG name on the code has every core word in the model. */
-  modelNamesRegistrant?: true;
 }
 
-type WriteBatch = (write: () => void) => void;
+type WriteBatch = (write: () => void) => Promise<void>;
+
+/** Allow process signals and timeout callbacks to run between SQLite transactions. */
+async function checkInterruption(signal: AbortSignal): Promise<void> {
+  await setImmediate();
+  signal.throwIfAborted();
+}
 
 /** Fence every raw mutation using the same owner and generation as the core runner. */
 function fencedWriter(handle: SqliteHandle, lease: SyncLease, signal: AbortSignal): WriteBatch {
@@ -113,7 +114,7 @@ function fencedWriter(handle: SqliteHandle, lease: SyncLease, signal: AbortSigna
   const renew = handle.prepare(
     'UPDATE mirror_sync_lease SET expires_at = ? WHERE id = 1 AND owner = ? AND generation = ?',
   );
-  return (write) => {
+  return async (write) => {
     signal.throwIfAborted();
     handle.transaction(() => {
       if (!held.get(lease.owner, lease.generation)) {
@@ -123,6 +124,7 @@ function fencedWriter(handle: SqliteHandle, lease: SyncLease, signal: AbortSigna
       signal.throwIfAborted();
       renew.run(Date.now() + lease.ttlMs, lease.owner, lease.generation);
     }, 'immediate');
+    await checkInterruption(signal);
   };
 }
 
@@ -152,15 +154,15 @@ const reclaimMemory: () => void = (() => {
  * the whole table before one checkpoint). The pending batch is itself capped at
  * {@link PAGE_SIZE} rows, so it adds only a small, fixed transient.
  */
-function ingestBatched<T>(
+async function ingestBatched<T>(
   writeBatch: WriteBatch,
   rows: Iterable<T>,
   onRow: (row: T) => void,
-): void {
+): Promise<void> {
   let batch: T[] = [];
-  const flush = (): void => {
+  const flush = async (): Promise<void> => {
     if (batch.length === 0) return;
-    writeBatch(() => {
+    await writeBatch(() => {
       for (const row of batch) onRow(row);
     });
     batch = [];
@@ -168,9 +170,9 @@ function ingestBatched<T>(
   };
   for (const row of rows) {
     batch.push(row);
-    if (batch.length >= PAGE_SIZE) flush();
+    if (batch.length >= PAGE_SIZE) await flush();
   }
-  flush();
+  await flush();
 }
 
 /** Pick the first present value across candidate header keys (FAA naming drift). */
@@ -187,8 +189,8 @@ function wipeTables(
   writeBatch: WriteBatch,
   lease: SyncLease,
   dataAsOf: string | undefined,
-): void {
-  writeBatch(() => {
+): Promise<void> {
+  return writeBatch(() => {
     handle
       .prepare(`
       INSERT INTO ${REGISTRY_GENERATION_TABLE} (id, owner, generation, loading, data_as_of)
@@ -212,11 +214,11 @@ function wipeTables(
 }
 
 /** Parse ENGINE.txt into an in-memory map and populate the engine_ref table. */
-function ingestEngines(
+async function ingestEngines(
   handle: SqliteHandle,
   writeBatch: WriteBatch,
   content: Buffer | undefined,
-): Map<string, EngineRef> {
+): Promise<Map<string, EngineRef>> {
   const map = new Map<string, EngineRef>();
   if (!content) return map;
   const insert = handle.prepare(
@@ -224,7 +226,7 @@ function ingestEngines(
        (code, mfr, model, engine_type_code, horsepower, thrust)
        VALUES (?, ?, ?, ?, ?, ?)`,
   );
-  ingestBatched(writeBatch, parseCsv(content), (row) => {
+  await ingestBatched(writeBatch, parseCsv(content), (row) => {
     const code = cleanField(pick(row, 'CODE'));
     if (!code) return;
     const mfr = cleanField(pick(row, 'MFR', 'MANUFACTURER'));
@@ -244,11 +246,11 @@ function ingestEngines(
 }
 
 /** Parse ACFTREF.txt into an in-memory map and populate aircraft_ref + its FTS. */
-function ingestAircraftRef(
+async function ingestAircraftRef(
   handle: SqliteHandle,
   writeBatch: WriteBatch,
   content: Buffer | undefined,
-): Map<string, AircraftRef> {
+): Promise<Map<string, AircraftRef>> {
   const map = new Map<string, AircraftRef>();
   if (!content) return map;
   const insert = handle.prepare(
@@ -261,7 +263,7 @@ function ingestAircraftRef(
   const insertFts = handle.prepare(
     `INSERT INTO ${AIRCRAFT_REF_FTS} (code, mfr, model) VALUES (?, ?, ?)`,
   );
-  ingestBatched(writeBatch, parseCsv(content), (row) => {
+  await ingestBatched(writeBatch, parseCsv(content), (row) => {
     const code = cleanField(pick(row, 'CODE'));
     if (!code) return;
     const mfr = cleanField(pick(row, 'MFR', 'MANUFACTURER'));
@@ -291,26 +293,27 @@ function ingestAircraftRef(
 }
 
 /** Parse DEREG.txt and populate the dereg table (both address blocks retained). */
-function ingestDereg(
+async function ingestDereg(
   handle: SqliteHandle,
   writeBatch: WriteBatch,
   content: Buffer | undefined,
   aircraftRefs: Map<string, AircraftRef>,
-): number {
+): Promise<number> {
   if (!content) return 0;
   const insert = handle.prepare(
     `INSERT INTO ${DEREG_TABLE}
        (n_number, serial_number, mfr_mdl_code, status_code, cancel_date, mode_s_code_hex,
         owner_name, street, street2, city, state, zip,
         physical_address, physical_address2, physical_city, physical_state,
-        physical_zip, physical_county, physical_country, export_country, year_mfr)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        physical_zip, physical_county, physical_country, export_country, year_mfr,
+        cert_issue_date, airworthiness_date, airworthiness_class_code)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   let count = 0;
-  ingestBatched(writeBatch, parseCsv(content), (row) => {
-    const nRaw = pick(row, 'N-NUMBER', 'N NUMBER');
-    if (!cleanField(nRaw)) return;
-    const nNumber = normalizeNNumber(nRaw ?? '');
+  await ingestBatched(writeBatch, parseCsv(content), (row) => {
+    const nRaw = cleanField(pick(row, 'N-NUMBER', 'N NUMBER'));
+    if (nRaw === undefined) return;
+    const nNumber = normalizeNNumber(nRaw);
     const code = cleanField(pick(row, 'MFR-MDL-CODE', 'MFR MDL CODE'));
     const ref = code ? aircraftRefs.get(code) : undefined;
     if (ref) classifyRegistrantNames(ref, row, false);
@@ -337,6 +340,9 @@ function ingestDereg(
       cleanField(pick(row, 'COUNTRY-PHYSICAL', 'PHYSICAL COUNTRY', 'PHYSICAL-COUNTRY')) ?? null,
       cleanField(pick(row, 'EXP-COUNTRY', 'EXP COUNTRY')) ?? null,
       parseIntField(pick(row, 'YEAR-MFR', 'YEAR MFR')) ?? null,
+      parseFaaDate(pick(row, 'CERT-ISSUE-DATE', 'CERT ISSUE DATE')) ?? null,
+      parseFaaDate(pick(row, 'AIR-WORTH-DATE', 'AIR WORTH DATE')) ?? null,
+      splitCertification(pick(row, 'CERTIFICATION')).airworthinessClass ?? null,
     );
     count++;
   });
@@ -344,11 +350,11 @@ function ingestDereg(
 }
 
 /** Parse RESERVED.txt and populate the reserved table. */
-function ingestReserved(
+async function ingestReserved(
   handle: SqliteHandle,
   writeBatch: WriteBatch,
   content: Buffer | undefined,
-): number {
+): Promise<number> {
   if (!content) return 0;
   const insert = handle.prepare(
     `INSERT INTO ${RESERVED_TABLE}
@@ -357,10 +363,10 @@ function ingestReserved(
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   let count = 0;
-  ingestBatched(writeBatch, parseCsv(content), (row) => {
-    const nRaw = pick(row, 'N-NUMBER', 'N NUMBER');
-    if (!cleanField(nRaw)) return;
-    const nNumber = normalizeNNumber(nRaw ?? '');
+  await ingestBatched(writeBatch, parseCsv(content), (row) => {
+    const nRaw = cleanField(pick(row, 'N-NUMBER', 'N NUMBER'));
+    if (nRaw === undefined) return;
+    const nNumber = normalizeNNumber(nRaw);
     insert.run(
       nNumber,
       cleanField(pick(row, 'REGISTRANT', 'NAME')) ?? null,
@@ -401,199 +407,9 @@ function splitCertification(raw: string | undefined): {
   };
 }
 
-const OTHER_NAME_HEADERS = Array.from({ length: 5 }, (_, index) => {
-  const i = index + 1;
-  return [`OTHER NAMES(${i})`, `OTHER-NAMES(${i})`, `OTHER NAMES ${i}`, `OTHER-NAMES-${i}`];
-});
-/** Corporation, government, LLC and non-citizen corporation registrants. */
-const ORGANIZATION_TYPES = new Set(['3', '5', '7', '8']);
-/**
- * Individual, partnership, co-owned and non-citizen co-owned registrants: the
- * only names that may contain, or be contained in, a builder name. DEREG and
- * co-owner names carry no registrant type, and containment against them matches
- * manufacturer and institution names.
- */
-const CONTAINMENT_TYPES = new Set(['1', '2', '4', '9']);
-const NAME_SUFFIXES = new Set(['JR', 'SR', 'II', 'III', 'IV']);
-/** Last words that make a name a company's. */
-const COMPANY_SUFFIXES = new Set(['INC', 'CO', 'CORP', 'LLC', 'LTD', 'COMPANY', 'CORPORATION']);
-const INITIAL = /^[A-Z]$/;
-
-/**
- * A name reduced to the words classification compares: uppercase, split on every
- * run of characters other than A–Z and 0–9, as a set. `core` drops single-letter
- * initials and generational suffixes. Keys join the sorted distinct words, so two
- * names with the same set have the same key. `company` is whether the last word
- * as written is a company suffix.
- */
-interface NameWords {
-  company: boolean;
-  core: readonly string[];
-  coreKey: string;
-  key: string;
-}
-
-type BuilderParts = readonly [NameWords, ...NameWords[]];
-
-function nameWords(name: string | undefined): NameWords | undefined {
-  if (!name) return;
-  const written = name
-    .toUpperCase()
-    .split(/[^A-Z0-9]+/)
-    .filter(Boolean);
-  const last = written.at(-1);
-  if (last === undefined) return;
-  const words = [...new Set(written)].sort();
-  const core = words.filter((word) => !INITIAL.test(word) && !NAME_SUFFIXES.has(word));
-  return {
-    key: words.join(' '),
-    core,
-    coreKey: core.join(' '),
-    company: COMPANY_SUFFIXES.has(last),
-  };
-}
-
-/** The whole builder name, then each part around `/`, `&` or `+` when it names several. */
-function builderNameParts(mfr: string | undefined): BuilderParts | undefined {
-  const whole = nameWords(mfr);
-  if (!mfr || !whole) return;
-  const parts = mfr.split(/[/&+]/).flatMap((part) => nameWords(part) ?? []);
-  return parts.length > 1 ? [whole, ...parts] : [whole];
-}
-
-/**
- * Whether a builder part names the person `name` names: the same words, or the
- * same two or more core words. With `containment`, also two or more shared core
- * words where one core set contains the other.
- */
-function namesPerson(
-  parts: readonly NameWords[],
-  name: string | undefined,
-  containment: boolean,
-): boolean {
-  const person = nameWords(name);
-  if (!person) return false;
-  return parts.some((part) => {
-    if (part.key === person.key || (part.core.length >= 2 && part.coreKey === person.coreKey)) {
-      return true;
-    }
-    if (!containment) return false;
-    const [small, large] =
-      part.core.length <= person.core.length ? [part.core, person.core] : [person.core, part.core];
-    return small.length >= 2 && small.every((word) => large.includes(word));
-  });
-}
-
-/**
- * Classify a non-type-certificated code against the names on one MASTER or DEREG
- * row that references it: its builder name, then its model. Only a MASTER row
- * carries a registrant type.
- */
-function classifyRegistrantNames(ref: AircraftRef, row: CsvRow, master: boolean): void {
-  if (ref.builderCertCode !== '1' && ref.builderCertCode !== '2') return;
-  const type = master ? cleanField(pick(row, 'TYPE REGISTRANT', 'TYPE-REGISTRANT')) : undefined;
-  classifyManufacturer(ref, row, master, type);
-  classifyModel(ref, row, master, type);
-}
-
-/**
- * Record only the evidence outcome for a builder name: `owner` when a registrant
- * or co-owner name on a row for the code names the same person as the builder,
- * and `organization` (which wins permanently) when a MASTER organization
- * registrant has the same words as the whole builder name. A name with no
- * registrant type (a DEREG registrant, any co-owner) matches a builder part only
- * with the same words, so on a company builder name it can only name a company:
- * it counts only against the parts of a company builder name that are not
- * company names themselves. The builder's words are derived per row rather than
- * kept on every reference: held for the whole rebuild, they grow the heap each
- * batch-boundary collection walks.
- */
-function classifyManufacturer(
-  ref: AircraftRef,
-  row: CsvRow,
-  master: boolean,
-  type: string | undefined,
-): void {
-  if (ref.manufacturerMatch === 'organization') return;
-  const organization = type !== undefined && ORGANIZATION_TYPES.has(type);
-  if (ref.manufacturerMatch === 'owner' && !organization) return;
-  const parts = builderNameParts(ref.mfr);
-  if (!parts) return;
-  const untypedParts = parts[0].company ? parts.filter((part) => !part.company) : parts;
-  if (organization) {
-    if (nameWords(row.NAME)?.key === parts[0].key) {
-      ref.manufacturerMatch = 'organization';
-      return;
-    }
-  } else if (
-    namesPerson(
-      master ? parts : untypedParts,
-      row.NAME,
-      type !== undefined && CONTAINMENT_TYPES.has(type),
-    )
-  ) {
-    ref.manufacturerMatch = 'owner';
-    return;
-  }
-  if (
-    ref.manufacturerMatch !== 'owner' &&
-    OTHER_NAME_HEADERS.some((headers) => namesPerson(untypedParts, pick(row, ...headers), false))
-  ) {
-    ref.manufacturerMatch = 'owner';
-  }
-}
-
-/**
- * Record whether the model names a person on the row: a co-owner, the DEREG
- * registrant, or a MASTER registrant of a type that may name a person (individual,
- * partnership, co-owned). It does when the model holds every core word of that
- * name and the name has two or more. The model's words are derived per row, as
- * the builder's are.
- */
-function classifyModel(
-  ref: AircraftRef,
-  row: CsvRow,
-  master: boolean,
-  type: string | undefined,
-): void {
-  if (ref.modelNamesRegistrant) return;
-  const model = nameWords(ref.model);
-  if (!model) return;
-  const registrant = !master || (type !== undefined && CONTAINMENT_TYPES.has(type));
-  const names = OTHER_NAME_HEADERS.map((headers) => pick(row, ...headers));
-  if (registrant) names.push(row.NAME);
-  const named = names.some((name) => {
-    const person = nameWords(name);
-    return (
-      person !== undefined &&
-      person.core.length >= 2 &&
-      person.core.every((word) => model.core.includes(word))
-    );
-  });
-  if (named) ref.modelNamesRegistrant = true;
-}
-
-/**
- * Whether a builder-certification 1/2 model is withheld: it names a registrant
- * ({@link classifyModel}), or the builder name is withheld and the model shares a
- * core word with it. A company builder name the company rule publishes is never
- * withheld, so its product models stay public.
- */
-function modelWithheld(ref: AircraftRef): boolean {
-  if (ref.builderCertCode !== '1' && ref.builderCertCode !== '2') return false;
-  if (ref.modelNamesRegistrant) return true;
-  if (ref.manufacturerMatch !== 'owner') return false;
-  const builder = nameWords(ref.mfr)?.core ?? [];
-  return nameWords(ref.model)?.core.some((word) => builder.includes(word)) ?? false;
-}
-
 /** Collect the 1–5 OTHER NAMES columns into a JSON array string (or null). */
 function collectOtherNames(row: CsvRow): string | null {
-  const names: string[] = [];
-  for (const headers of OTHER_NAME_HEADERS) {
-    const value = cleanField(pick(row, ...headers));
-    if (value) names.push(value);
-  }
+  const names = [...coOwnerNames(row)];
   return names.length > 0 ? JSON.stringify(names) : null;
 }
 
@@ -603,9 +419,9 @@ function masterRowToRecord(
   aircraftRefs: Map<string, AircraftRef>,
   engineRefs: Map<string, EngineRef>,
 ): MirrorRow | null {
-  const nRaw = pick(row, 'N-NUMBER', 'N NUMBER');
-  if (!cleanField(nRaw)) return null;
-  const nNumber = normalizeNNumber(nRaw ?? '');
+  const nRaw = cleanField(pick(row, 'N-NUMBER', 'N NUMBER'));
+  if (nRaw === undefined) return null;
+  const nNumber = normalizeNNumber(nRaw);
 
   const mfrMdlCode = cleanField(pick(row, 'MFR MDL CODE', 'MFR-MDL-CODE'));
   const engMfrMdlCode = cleanField(pick(row, 'ENG MFR MDL', 'ENG-MFR-MDL', 'ENG MFR MDL CODE'));
@@ -720,27 +536,36 @@ export function createFaaIngester(
 
     const handle = await getHandle();
     const writeBatch = fencedWriter(handle, lease, signal);
-    wipeTables(handle, writeBatch, lease, dataAsOf);
+    await checkInterruption(signal);
+    await wipeTables(handle, writeBatch, lease, dataAsOf);
 
     // Each reference/status entry is inflated on demand, consumed, then dropped
     // before the next is read — so at most one decompressed file (plus the small
     // in-memory ref maps) is resident, and peak scales with the largest file.
-    const engineRefs = ingestEngines(handle, writeBatch, archive.readEntry('ENGINE.txt'));
+    const engineRefs = await ingestEngines(handle, writeBatch, archive.readEntry('ENGINE.txt'));
     logger.info(`Ingested ${engineRefs.size} engine reference rows`);
 
-    const aircraftRefs = ingestAircraftRef(handle, writeBatch, archive.readEntry('ACFTREF.txt'));
+    const aircraftRefs = await ingestAircraftRef(
+      handle,
+      writeBatch,
+      archive.readEntry('ACFTREF.txt'),
+    );
     logger.info(`Ingested ${aircraftRefs.size} aircraft reference rows`);
 
-    const deregCount = ingestDereg(
+    const deregCount = await ingestDereg(
       handle,
       writeBatch,
       archive.readEntry('DEREG.txt'),
       aircraftRefs,
     );
-    writeBatch(() => addCancellationSearchIndexes(handle));
+    await writeBatch(() => addCancellationSearchIndexes(handle));
     logger.info(`Ingested ${deregCount} deregistered rows`);
 
-    const reservedCount = ingestReserved(handle, writeBatch, archive.readEntry('RESERVED.txt'));
+    const reservedCount = await ingestReserved(
+      handle,
+      writeBatch,
+      archive.readEntry('RESERVED.txt'),
+    );
     logger.info(`Ingested ${reservedCount} reserved rows`);
 
     // Stream the MASTER file(s) as registration pages — the split parts if the
@@ -758,7 +583,7 @@ export function createFaaIngester(
         if (page.length >= PAGE_SIZE) {
           totalRecords += page.length;
           yield { records: page };
-          signal.throwIfAborted();
+          await checkInterruption(signal);
           page = [];
           reclaimMemory();
         }
@@ -768,12 +593,13 @@ export function createFaaIngester(
     if (page.length > 0) {
       totalRecords += page.length;
       yield { records: page };
+      await checkInterruption(signal);
     }
 
     const classify = handle.prepare(
       `UPDATE ${AIRCRAFT_REF_TABLE} SET manufacturer_redacted = ?, model_redacted = ? WHERE code = ?`,
     );
-    ingestBatched(writeBatch, aircraftRefs, ([code, ref]) => {
+    await ingestBatched(writeBatch, aircraftRefs, ([code, ref]) => {
       if (
         ref.builderCertCode === '0' ||
         ref.builderCertCode === '1' ||
@@ -785,7 +611,7 @@ export function createFaaIngester(
     // Only after every classification write: the record vouches for this
     // generation's classification, and readers see it once the terminal commit
     // publishes the generation.
-    writeBatch(() => {
+    await writeBatch(() => {
       handle
         .prepare(`
           INSERT INTO ${REGISTRY_CLASSIFICATION_TABLE} (id, rule, generation) VALUES (1, ?, ?)

@@ -4,7 +4,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { openSqliteHandle, type SqliteHandle, type SqlValue } from '@cyanheads/mcp-ts-core/mirror';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CLASSIFICATION_RULE } from '@/services/registry/ingest.js';
+import { CLASSIFICATION_RULE } from '@/services/registry/builder-classification.js';
 import {
   DESIGNATOR_SPELLING_BUDGET,
   type FtsTermMatch,

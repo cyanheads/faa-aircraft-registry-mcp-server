@@ -104,7 +104,9 @@ export interface AircraftTypeRecord {
 export interface RegistrationSummary {
   aircraftType?: CodedValue;
   airworthinessClass?: CodedValue;
+  certIssueDate?: string;
   engineManufacturerModelCode?: string;
+  expirationDate?: string;
   make?: string;
   manufacturerModelCode?: string;
   model?: string;
@@ -133,7 +135,10 @@ export interface AircraftTypeSummary {
 
 /** One historical DEREG entry for an N-number, which may have been reassigned. */
 export interface CancellationRecord {
+  airworthinessClass?: CodedValue;
+  airworthinessDate?: string;
   cancelDate?: string;
+  certIssueDate?: string;
   exportCountry?: string;
   make?: string;
   manufacturerModelCode?: string;
@@ -167,7 +172,7 @@ export type RegistrationStatusResult = {
       expirationDate?: string;
       airworthinessDate?: string;
     }
-  | (CancellationRecord & {
+  | (Omit<CancellationRecord, 'airworthinessClass' | 'airworthinessDate' | 'certIssueDate'> & {
       recordType: 'deregistered';
       nNumber: string;
       nNumberDisplay: string;

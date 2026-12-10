@@ -29,7 +29,22 @@ export const codedValueSchema = z
  */
 export const cancellationSchema = z
   .object({
+    airworthinessClass: codedValueSchema
+      .optional()
+      .describe(
+        'Airworthiness classification code and available label on the cancellation record.',
+      ),
+    airworthinessDate: z
+      .string()
+      .optional()
+      .describe('Airworthiness date on the cancellation record (YYYY-MM-DD).'),
     cancelDate: z.string().optional().describe('Cancellation date, YYYY-MM-DD.'),
+    certIssueDate: z
+      .string()
+      .optional()
+      .describe(
+        'Issue date of the registration certificate on the cancellation record (YYYY-MM-DD).',
+      ),
     serialNumber: z.string().optional().describe('Manufacturer serial number.'),
     manufacturerModelCode: z.string().optional().describe('FAA manufacturer/model/series code.'),
     make: z.string().optional().describe('Aircraft manufacturer name.'),

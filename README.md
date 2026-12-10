@@ -13,7 +13,7 @@
 
 <div align="center">
 
-[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/faa-aircraft-registry-mcp-server/releases/latest/download/faa-aircraft-registry-mcp-server.mcpb) [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=faa-aircraft-registry-mcp-server&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBjeWFuaGVhZHMvZmFhLWFpcmNyYWZ0LXJlZ2lzdHJ5LW1jcC1zZXJ2ZXIiXX0=) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22faa-aircraft-registry-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Ffaa-aircraft-registry-mcp-server%22%5D%7D)
+[![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/faa-aircraft-registry-mcp-server/releases/latest/download/faa-aircraft-registry-mcp-server.mcpb) [![Install in Codex](https://img.shields.io/badge/Install_in-Codex-000000?style=for-the-badge&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyByb2xlPSJpbWciIHZpZXdCb3g9IjAgMCAyNCAyNCIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48dGl0bGU%2BT3BlbkFJPC90aXRsZT48cGF0aCBmaWxsPSJ3aGl0ZSIgZD0iTTIyLjI4MTkgOS44MjExYTUuOTg0NyA1Ljk4NDcgMCAwIDAtLjUxNTctNC45MTA4IDYuMDQ2MiA2LjA0NjIgMCAwIDAtNi41MDk4LTIuOUE2LjA2NTEgNi4wNjUxIDAgMCAwIDQuOTgwNyA0LjE4MThhNS45ODQ3IDUuOTg0NyAwIDAgMC0zLjk5NzcgMi45IDYuMDQ2MiA2LjA0NjIgMCAwIDAgLjc0MjcgNy4wOTY2IDUuOTggNS45OCAwIDAgMCAuNTExIDQuOTEwNyA2LjA1MSA2LjA1MSAwIDAgMCA2LjUxNDYgMi45MDAxQTUuOTg0NyA1Ljk4NDcgMCAwIDAgMTMuMjU5OSAyNGE2LjA1NTcgNi4wNTU3IDAgMCAwIDUuNzcxOC00LjIwNTggNS45ODk0IDUuOTg5NCAwIDAgMCAzLjk5NzctMi45MDAxIDYuMDU1NyA2LjA1NTcgMCAwIDAtLjc0NzUtNy4wNzI5em0tOS4wMjIgMTIuNjA4MWE0LjQ3NTUgNC40NzU1IDAgMCAxLTIuODc2NC0xLjA0MDhsLjE0MTktLjA4MDQgNC43NzgzLTIuNzU4MmEuNzk0OC43OTQ4IDAgMCAwIC4zOTI3LS42ODEzdi02LjczNjlsMi4wMiAxLjE2ODZhLjA3MS4wNzEgMCAwIDEgLjAzOC4wNTJ2NS41ODI2YTQuNTA0IDQuNTA0IDAgMCAxLTQuNDk0NSA0LjQ5NDR6bS05LjY2MDctNC4xMjU0YTQuNDcwOCA0LjQ3MDggMCAwIDEtLjUzNDYtMy4wMTM3bC4xNDIuMDg1MiA0Ljc4MyAyLjc1ODJhLjc3MTIuNzcxMiAwIDAgMCAuNzgwNiAwbDUuODQyOC0zLjM2ODV2Mi4zMzI0YS4wODA0LjA4MDQgMCAwIDEtLjAzMzIuMDYxNUw5Ljc0IDE5Ljk1MDJhNC40OTkyIDQuNDk5MiAwIDAgMS02LjE0MDgtMS42NDY0ek0yLjM0MDggNy44OTU2YTQuNDg1IDQuNDg1IDAgMCAxIDIuMzY1NS0xLjk3MjhWMTEuNmEuNzY2NC43NjY0IDAgMCAwIC4zODc5LjY3NjVsNS44MTQ0IDMuMzU0My0yLjAyMDEgMS4xNjg1YS4wNzU3LjA3NTcgMCAwIDEtLjA3MSAwbC00LjgzMDMtMi43ODY1QTQuNTA0IDQuNTA0IDAgMCAxIDIuMzQwOCA3Ljg3MnptMTYuNTk2MyAzLjg1NThMMTMuMTAzOCA4LjM2NCAxNS4xMTkyIDcuMmEuMDc1Ny4wNzU3IDAgMCAxIC4wNzEgMGw0LjgzMDMgMi43OTEzYTQuNDk0NCA0LjQ5NDQgMCAwIDEtLjY3NjUgOC4xMDQydi01LjY3NzJhLjc5Ljc5IDAgMCAwLS40MDctLjY2N3ptMi4wMTA3LTMuMDIzMWwtLjE0Mi0uMDg1Mi00Ljc3MzUtMi43ODE4YS43NzU5Ljc3NTkgMCAwIDAtLjc4NTQgMEw5LjQwOSA5LjIyOTdWNi44OTc0YS4wNjYyLjA2NjIgMCAwIDEgLjAyODQtLjA2MTVsNC44MzAzLTIuNzg2NmE0LjQ5OTIgNC40OTkyIDAgMCAxIDYuNjgwMiA0LjY2ek04LjMwNjUgMTIuODYzbC0yLjAyLTEuMTYzOGEuMDgwNC4wODA0IDAgMCAxLS4wMzgtLjA1NjdWNi4wNzQyYTQuNDk5MiA0LjQ5OTIgMCAwIDEgNy4zNzU3LTMuNDUzN2wtLjE0Mi4wODA1TDguNzA0IDUuNDU5YS43OTQ4Ljc5NDggMCAwIDAtLjM5MjcuNjgxM3ptMS4wOTc2LTIuMzY1NGwyLjYwMi0xLjQ5OTggMi42MDY5IDEuNDk5OHYyLjk5OTRsLTIuNTk3NCAxLjQ5OTctMi42MDY3LTEuNDk5N1oiLz48L3N2Zz4%3D)](https://developers.openai.com/codex/mcp) [![Install in GitHub Copilot](https://img.shields.io/badge/Install_in-GitHub_Copilot-000000?style=for-the-badge&logo=githubcopilot&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22faa-aircraft-registry-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Ffaa-aircraft-registry-mcp-server%22%5D%7D)
 
 [![Framework](https://img.shields.io/badge/Built%20on-@cyanheads/mcp--ts--core-67E8F9?style=flat-square)](https://www.npmjs.com/package/@cyanheads/mcp-ts-core)
 
@@ -71,7 +71,7 @@ The [FAA registry guide](skills/faa-aircraft-registry-guide/SKILL.md) covers mod
 - Accepts the same N-number forms as `faa_lookup_registration`
 - Checks the active, reserved, and deregistered files in that order
 - `recordType` is `active`, `deregistered`, `reserved`, or `unknown`; a number absent from the snapshot returns `unknown`, not an error
-- Includes available `cancellations` newest first, with aircraft identity and export country when known. An N-number can be reassigned, so its history can span different airframes
+- Includes available `cancellations` newest first, with aircraft identity, export country, certificate issue date, airworthiness date, and airworthiness class when recorded. An N-number can be reassigned, so its history can span different airframes
 - A cancellation row's status is the status recorded on that row, not the current registration state or a cancellation cause; no owner data is returned
 - Error: `invalid_n_number`
 
@@ -87,6 +87,7 @@ The [FAA registry guide](skills/faa-aircraft-registry-guide/SKILL.md) covers mod
 - Serial matching is exact after trimming and ignores case; leading zeros, punctuation, and internal spaces remain significant. Serials can repeat across manufacturers; combine with a model filter to narrow them
 - `limit` defaults to 25 and clamps to 200 with a notice; `FAA_CLAMP_LIMITS=false` rejects larger requests. Responses report `totalCount` and `nextOffset` for `offset` paging
 - Each result carries an N-number to pass to `faa_lookup_registration`
+- Search rows include `certIssueDate` and `expirationDate` when recorded. Use these for certificate issue and renewal schedules. The date an aircraft first entered the register cannot be inferred from its certificate.
 - Errors: `no_filters`, `invalid_code`, `invalid_state`, `invalid_mode_s_code`, `invalid_aircraft_type`, `invalid_engine_code`, `invalid_airworthiness_class`, `invalid_year_range`, and `owner_search_disabled` (owner-name search is off while `FAA_REDACT_OWNER_PII` is on)
 
 ---
@@ -100,6 +101,7 @@ The [FAA registry guide](skills/faa-aircraft-registry-guide/SKILL.md) covers mod
 - `cancelDateFrom` and `cancelDateTo` are inclusive `YYYY-MM-DD` dates; rows with no cancel date never match a bound
 - Rows come newest `cancelDate` first with undated rows last, then by N-number. Each carries `nNumber`, `nNumberDisplay`, `cancelDate`, `serialNumber`, `manufacturerModelCode`, `make`, `model`, `status`, `exportCountry`, `yearManufactured`, and `modeSCodeHex` (the mark's address, not the airframe's); pass a row's `nNumber` to `faa_get_registration_status`
 - `make` and `model` follow the same redaction as the status tool's cancellation rows; no owner name or address is returned or matched in either mode
+- Rows also include `certIssueDate`, `airworthinessDate`, and `airworthinessClass` when recorded. These fields appear on older mirrors after their first successful refresh with this version.
 - `limit` defaults to 25 and clamps to 200 with a notice; `FAA_CLAMP_LIMITS=false` rejects larger requests. Responses report `totalCount` and `nextOffset` for `offset` paging
 - Errors: `no_filters`, `invalid_code`, `invalid_date`, `invalid_date_range` (`cancelDateFrom` after `cancelDateTo`)
 
@@ -139,7 +141,7 @@ FAA registry-specific:
 - Daily index refresh under HTTP transport, aligned to the FAA's nightly re-release
 - Pre-joined records: one call returns decoded aircraft, engine, and status
 - Owner name and address are redacted by default, and owner-name search is disabled until `FAA_REDACT_OWNER_PII=false`
-- Builder names matching the personal name of a current or former registrant are withheld from aircraft output and matching under redaction, as are builder-certification 1/2 models that name a registrant or share a core word with a withheld builder name, and kit manufacturers and kit models repeating a withheld one. A company builder name (ending `INC`, `CO`, `CORP`, `LLC`, `LTD`, `COMPANY`, or `CORPORATION`) matched only by a former registrant or co-owner stays public. Withheld values are omitted, and records stay reachable through exact filters such as `manufacturerModelCode` and `serialNumber`
+- Builder names matching a current or former registrant's personal name are withheld from output and search. Under builder certification 1 or 2, a model is also withheld when it names a registrant or shares a core word with a matched part of the builder name. A model can retain a kit brand from another part. When the match spans parts and cannot be attributed, the whole builder name is used. Repeated kit manufacturer and model aliases follow the same redaction. A company builder name (ending `INC`, `CO`, `CORP`, `LLC`, `LTD`, `COMPANY`, or `CORPORATION`) matched only by a former registrant or co-owner stays public. Exact filters such as `manufacturerModelCode` and `serialNumber` still find the record
 - A rebuild is unavailable to readers until it completes; a failed rebuild cannot serve partial registry results
 - Mode S hex codes match the ICAO 24-bit addresses used by flight-tracking feeds
 
@@ -260,7 +262,8 @@ FAA_MIRROR_PATH=/path/to/faa-registry.db node dist/cli/faa-mirror-refresh.js
 - **Keep the path stable.** Point `FAA_MIRROR_PATH` (and the same env var in your MCP client config) at a persistent location so the built index is reused across runs. Default: `.mirror/faa-registry.db`.
 - **Daily refresh.** Under HTTP transport the server schedules a daily `mirror:refresh`. From the first table replacement until successful completion, queries return retryable `ServiceUnavailable` (`mirror_loading`). An interrupted rebuild stays unavailable until a refresh succeeds. A download or archive-manifest failure before replacement preserves the complete index. Under stdio, run `mirror:refresh` out-of-band (e.g. a cron job).
 - **Existing indexes.** Run `mirror:refresh` after upgrading to populate manufacturer and model classification, source date, and cancellation fields. An index upgraded from an earlier release withholds builder-certification 1/2 manufacturer names and models under redaction until the first `mirror:refresh` of this release completes; type-certificated names stay public, and exact-code and serial searches still find the records. An index that an older release refreshes is in the same state until this release refreshes it again. Use matching server and CLI versions when refreshing the same database. The cancellation search indexes build on the first open after upgrading, without a refresh.
-- **Recovery after a process exit.** An immediate refresh can return `sync_locked` while the interrupted writer's lease remains valid. Wait for the lease to expire, then rerun `mirror:refresh`.
+- **Interrupting a writer.** After `mirror:init` or `mirror:refresh` exits on Ctrl-C or SIGTERM, you can restart it immediately. If a writer was killed before it could release its lease, wait up to two minutes before retrying. If another writer is active, let it finish.
+- **Integrity checks.** `mirror:verify` checks SQLite and compares the FTS5 index with its registration table. Run it with write access to the index and outside active refreshes so it can take the SQLite write lock.
 - **Docker.** The image ships the mirror CLI and a writable `.mirror` data directory owned by the runtime user. Mount a volume there and run `mirror:init` once (e.g. `docker exec <container> bun run mirror:init`, or a one-shot init job against the shared volume) so the index persists across container restarts.
 - **Until the index exists,** every query fails with a `ServiceUnavailable` error whose recovery hint points to `mirror:init` — there is no live API to fall back to, so the cold state surfaces loudly rather than returning empty results.
 
@@ -318,9 +321,15 @@ bun run mirror:init
 | `LOGS_DIR` | Directory for log files (Node.js only). Relative paths resolve from the server package. | `<server-package-root>/logs` |
 | `LOG_TOOL_FAILURE_PAYLOADS` | Log each failed tool call's arguments and result (cap: `LOG_TOOL_FAILURE_PAYLOAD_MAX_BYTES`, default `16384`). | `false` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry instrumentation](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
-| `MCP_USAGE_REPORTING` | Usage reports are off unless this is `true`; then the server sends its author a daily summary of tool-call counts, failure kinds, and latency (never arguments, outputs, or error messages). `DO_NOT_TRACK` turns them off regardless. | `false` |
+| `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 
 See [`.env.example`](./.env.example) for the full list of optional overrides.
+
+### Usage reports
+
+Usage reports (telemetry) are **off by default**. Nothing is sent unless you set `MCP_USAGE_REPORTING=true`, and `DO_NOT_TRACK` is respected: any value other than `0`, `false`, `no`, or `off` keeps reports off.
+
+When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/reports` once a day and at shutdown: tool-call counts, failure types, latency, the server and runtime versions, OS, and CPU architecture. It identifies the install only by a keyed hash of a random ID and never includes argument values, results, error messages, environment values, or hostnames. Set `MCP_USAGE_REPORTING_ENDPOINT` to use your own receiver. [Full report format](https://github.com/cyanheads/mcp-ts-core/blob/main/framework-skills/api-telemetry/SKILL.md#usage-reports).
 
 ## Running the server
 

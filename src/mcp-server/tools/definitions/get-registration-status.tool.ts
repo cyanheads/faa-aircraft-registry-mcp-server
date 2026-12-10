@@ -188,6 +188,11 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
       for (const [index, row] of r.cancellations.entries()) {
         lines.push('', `#### Cancellation ${index + 1}`);
         if (row.cancelDate) push(`**Cancelled:** ${escapeMarkdownInline(row.cancelDate)}`);
+        if (row.certIssueDate)
+          push(`**Certificate issued:** ${escapeMarkdownInline(row.certIssueDate)}`);
+        if (row.airworthinessDate)
+          push(`**Airworthiness date:** ${escapeMarkdownInline(row.airworthinessDate)}`);
+        push(renderCoded('Airworthiness class', row.airworthinessClass));
         if (row.serialNumber) push(`**Serial number:** ${escapeMarkdownInline(row.serialNumber)}`);
         if (row.manufacturerModelCode)
           push(`**Mfr/model code:** ${escapeMarkdownInline(row.manufacturerModelCode)}`);

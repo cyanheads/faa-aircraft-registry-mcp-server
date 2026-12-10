@@ -270,7 +270,9 @@ The dataset is one ~1M-row corpus that changes daily but is queried far more tha
   created by running the bundled mirror CLI with `mirror:init` before the first query.
   The Docker image provides a writable `.mirror` directory. Use `docker exec` in the
   running container or run the CLI in a one-shot container with the same volume. An
-  interrupted initial build restarts with a new generation.
+  interrupted initial build restarts with a new generation. Both writer CLIs pass SIGINT and
+  SIGTERM to the sync runner. The ingester yields between batches outside its SQLite transactions
+  so the runner can record the interruption and release the lease before exit.
 - **Refresh on a daily schedule.** Register `mirror:refresh` on a cron via `schedulerService`
   inside `setup()` (gated to HTTP transport so stdio operators run it out-of-band), aligned to
   the FAA's 11:30 PM Central re-release. A refresh rebuilds from the latest ZIP; a
@@ -302,10 +304,12 @@ The dataset is one ~1M-row corpus that changes daily but is queried far more tha
   names, which carry no registrant type, do not withhold it, though they still count against the
   non-company parts of such a name (a part split on `/`, `&` or `+`). Each MASTER or DEREG row is
   compared only with the builder name of the code it references.
-  A model is withheld when its builder name is withheld and the model shares a core word with it,
-  or when it holds every core word (two or more) of a MASTER type 1/2/4/9 registrant, a co-owner,
-  or a DEREG name on that code. A company builder name the company rule publishes keeps its
-  product models public. A kit model repeating a withheld model is withheld; a different one stays.
+  When a builder name is withheld, a model sharing a core word with any matched builder part is
+  withheld too. A whole-name match that cannot be fully attributed to those parts retains
+  whole-name overlap protection. This allows a model sharing only an unmatched kit brand to
+  stay public. Independently, a model holding every core word (two or more) of a MASTER type
+  1/2/4/9 registrant, co-owner, or DEREG name on that code is withheld, even if the builder is
+  public. A kit model repeating a withheld model is withheld. A different one stays public.
   Each rebuild ends by writing the classification record: the rule number it classified by
   (`CLASSIFICATION_RULE`, bumped with any change to what classification withholds or publishes)
   and the lease generation, under the lease fence after the last classification write. Under
@@ -366,7 +370,8 @@ registration row for fast single-call lookup, with FTS5 over the searchable text
   classification, written under the lease fence after the classify pass. Releases before store
   version 4 never write it.
 - **`dereg`** (from `DEREG`; resolves status and backs `faa_search_cancellations`): `n_number`,
-  `serial_number`, `mfr_mdl_code`, `status_code`, `cancel_date`, `mode_s_code_hex`, `export_country`, `year_mfr`, plus
+  `serial_number`, `mfr_mdl_code`, `status_code`, `cancel_date`, `mode_s_code_hex`, `export_country`, `year_mfr`,
+  `cert_issue_date`, `airworthiness_date`, and `airworthiness_class_code`, plus
   mailing-address fields (`owner_name`, `street`, `street2`, `city`, `state`, `zip`) and a
   separate physical-address block (`physical_address`, `physical_address2`, `physical_city`,
   `physical_state`, `physical_zip`, `physical_county`, `physical_country`) — all

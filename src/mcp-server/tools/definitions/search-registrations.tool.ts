@@ -50,6 +50,11 @@ const registrationSummarySchema = z
     state: z.string().optional().describe('Registrant state/territory abbreviation.'),
     aircraftType: codedValueSchema.optional().describe('Aircraft type as code + label.'),
     status: codedValueSchema.optional().describe('Registration status as code + label.'),
+    certIssueDate: z
+      .string()
+      .optional()
+      .describe('Issue date of the registration certificate (YYYY-MM-DD).'),
+    expirationDate: z.string().optional().describe('Registration expiration date (YYYY-MM-DD).'),
     modeSCodeHex: z.string().optional().describe('Mode S code in hex (ICAO 24-bit address).'),
     engineManufacturerModelCode: z
       .string()
@@ -377,6 +382,9 @@ export const searchRegistrationsTool = tool('faa_search_registrations', {
       if (airworthiness) facts.push(`Airworthiness class: ${escapeMarkdownInline(airworthiness)}`);
       const status = coded(r.status);
       if (status) facts.push(`Status: ${escapeMarkdownInline(status)}`);
+      if (r.certIssueDate)
+        facts.push(`Certificate issued: ${escapeMarkdownInline(r.certIssueDate)}`);
+      if (r.expirationDate) facts.push(`Expires: ${escapeMarkdownInline(r.expirationDate)}`);
       if (r.state) facts.push(`State: ${escapeMarkdownInline(r.state)}`);
       if (r.modeSCodeHex) facts.push(`Mode S: ${escapeMarkdownInline(r.modeSCodeHex)}`);
       if (facts.length > 0) lines.push(facts.join(' | '));

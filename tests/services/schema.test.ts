@@ -81,6 +81,34 @@ describe('auxiliaryTablesMigration — fresh-database build', () => {
     expect(hit?.code).toBe('2072714');
   });
 
+  it('upgrades version 5 cancellation rows without fabricating certificate or airworthiness data', async () => {
+    const spec = registrationStoreSpec(tempDbPath());
+    const legacy = sqliteMirrorStore({
+      ...spec,
+      version: 5,
+      migrations: spec.migrations?.filter(({ version }) => version <= 5) ?? [],
+    });
+    const before = await legacy.raw();
+    before.exec("INSERT INTO dereg (n_number, cancel_date) VALUES ('610DR', '2019-03-04')");
+    await legacy.close();
+
+    store = sqliteMirrorStore(spec);
+    const after = await store.raw();
+    expect(
+      after
+        .prepare(
+          'SELECT n_number, cancel_date, cert_issue_date, airworthiness_date, airworthiness_class_code FROM dereg',
+        )
+        .get(),
+    ).toEqual({
+      n_number: '610DR',
+      cancel_date: '2019-03-04',
+      cert_issue_date: null,
+      airworthiness_date: null,
+      airworthiness_class_code: null,
+    });
+  });
+
   it('is idempotent — a second open of the same database re-runs nothing and still holds data', async () => {
     const path = tempDbPath();
     const first = sqliteMirrorStore(registrationStoreSpec(path));
@@ -414,7 +442,12 @@ describe('model classification column', () => {
 
   it('reopens a store whose recorded version was set back below 4, keeping the column', async () => {
     const path = tempDbPath();
-    const first = sqliteMirrorStore(registrationStoreSpec(path));
+    const spec = registrationStoreSpec(path);
+    const first = sqliteMirrorStore({
+      ...spec,
+      version: 4,
+      migrations: spec.migrations?.filter(({ version }) => version <= 4) ?? [],
+    });
     const handle = await first.raw();
     handle.exec(`
       INSERT INTO aircraft_ref (code, model, builder_cert_code, model_redacted)
@@ -424,11 +457,11 @@ describe('model classification column', () => {
     `);
     await first.close();
 
-    const reopened = sqliteMirrorStore(registrationStoreSpec(path));
+    const reopened = sqliteMirrorStore(spec);
     try {
       const again = await reopened.raw();
       expect(again.prepare('SELECT MAX(version) AS v FROM schema_version').get()).toEqual({
-        v: 5,
+        v: 6,
       });
       expect(again.prepare('SELECT code, model_redacted FROM aircraft_ref').all()).toEqual([
         { code: '3270002', model_redacted: 0 },
@@ -464,7 +497,7 @@ describe('cancellation-search indexes', () => {
     const store = sqliteMirrorStore(registrationStoreSpec(tempDbPath()));
     try {
       const handle = await store.raw();
-      expect(version(handle)).toBe(5);
+      expect(version(handle)).toBe(6);
       expect(indexNames(handle)).toEqual(expect.arrayContaining(cancellationIndexes));
     } finally {
       await store.close();
@@ -491,7 +524,7 @@ describe('cancellation-search indexes', () => {
     const upgraded = sqliteMirrorStore(spec);
     try {
       const handle = await upgraded.raw();
-      expect(version(handle)).toBe(5);
+      expect(version(handle)).toBe(6);
       expect(indexNames(handle)).toEqual(expect.arrayContaining(cancellationIndexes));
       const serial =
         'SELECT n_number FROM dereg WHERE serial_number = ? COLLATE NOCASE ORDER BY rowid';
