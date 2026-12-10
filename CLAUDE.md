@@ -2,7 +2,7 @@
 
 **Server:** faa-aircraft-registry-mcp-server
 **Version:** 0.3.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.25`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0 (protocol revisions 2026-07-28 and 2025-*)
 **Zod:** ^4.6.7
@@ -268,6 +268,7 @@ src/
       registry-search.ts                # SQL/FTS search, cancellation search, exact serial filter, manufacturer and model matching gates
       registry-mirror.ts                # mirror construction and raw-writer lease binding
       registry-snapshot.ts              # transactional readiness, source date and query snapshot
+      builder-classification.ts         # registrant evidence for builder and model redaction
       ingest.ts                         # sync ingester: download ZIP → parse MASTER (single or MASTER-1..9) + ACFTREF/ENGINE/DEREG/RESERVED → pre-join
       zip.ts  csv.ts                     # ZIP extraction + comma-delimited parsing
       decode.ts                         # static decode maps (status, type, region, category, …) applied at query time
@@ -291,6 +292,7 @@ src/
     faa-mirror-refresh.ts               # mirror:refresh — full rebuild
     faa-mirror-verify.ts                # mirror:verify — readiness + integrity check
     _mirror-context.ts                 # shared mirror-instance shim for the three CLI scripts
+    _run-mirror-writer.ts              # cancellation, lease contention, and cleanup for init and refresh
 ```
 
 ---
@@ -379,7 +381,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run test:package` | Build and exercise the npm tarball and cleaned MCPB with real Node and Bun processes |
 | `bun run mirror:init` | Build the SQLite registry index from the FAA ZIP before first use, never on server startup. Rerunning after an interruption starts a full rebuild. |
 | `bun run mirror:refresh` | Rebuild the index from the latest FAA release. The HTTP server schedules this daily; stdio operators run it out-of-band. |
-| `bun run mirror:verify` | Report index health — readiness, sync status, record count, SQLite integrity check. Exits non-zero when not ready or integrity fails. |
+| `bun run mirror:verify` | Report readiness, sync status, record count, and SQLite and FTS5 integrity. The integrity check takes a write lock. Exits non-zero when the mirror is unready or integrity fails. |
 | `bun run start:stdio` | Production mode (stdio) |
 | `bun run start:http` | Production mode (HTTP) |
 | `bun run changelog:build` | Regenerate `CHANGELOG.md` from `changelog/*.md` |
@@ -392,13 +394,13 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`bun run bundle` produces a stdio-only `.mcpb` for Claude Desktop. Use root-anchored entries in `.mcpbignore` for source, tests, docs, plugin manifests, and other repository-local paths. Root `skills/` and the compiled mirror CLI in `dist/cli/` ship in the bundle. Cleanup removes dev dependencies, dependency agent docs, DuckDB platform bindings, node-gyp intermediate files, and build-only package files. The required `better-sqlite3` dependency retains all eight N-API prebuilts (macOS, Windows, Linux glibc/musl × x64/arm64).
+`bun run bundle` produces a stdio-only `.mcpb` for Claude Desktop. Use root-anchored entries in `.mcpbignore` for source, tests, docs, plugin manifests, and other repository-local paths. Root `skills/` and the compiled mirror CLI in `dist/cli/` ship in the bundle. Cleanup removes dev dependencies, dependency agent docs, DuckDB platform bindings, node-gyp intermediate files, build-only package files, and dependency test suites. The required `better-sqlite3` dependency retains all eight N-API prebuilts (macOS, Windows, Linux glibc/musl × x64/arm64).
 
 Root `plugin.json` and `mcp.json` are the Agent Plugins 1.0.0 metadata and stdio launcher. Keep user-supplied variables in the host overlays and retain the `.codex-plugin/plugin.json` pointer to `./.codex-plugin/mcp.json` so Codex can forward them.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
-**README install badges** (Claude Desktop `.mcpb`, Cursor, VS Code) and the `base64` / `encodeURIComponent` config-generation commands are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
+**README install badges** cover Claude Desktop (`.mcpb`), Codex, and GitHub Copilot. The `polish-docs-meta` skill's `framework-skills/polish-docs-meta/references/readme.md` reference gives the layout and the `encodeURIComponent` command for the Copilot badge.
 
 ---
 
