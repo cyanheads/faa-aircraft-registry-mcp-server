@@ -868,3 +868,153 @@ describe('cancel-date grammar', () => {
     }
   });
 });
+
+describe('RegistryService — pending N-number change (#57)', () => {
+  it.each([
+    ['NC', 'N-Number change in process'],
+    ['NN', 'N-Number change, expiry notice sent'],
+    ['CN', 'N-Number change, expire notice sent'],
+    ['CE', 'N-Number change expired'],
+  ])(
+    'surfaces pendingNNumberChange for reservation type %s on lookup and status',
+    async (tr, label) => {
+      const service = await makeService(true);
+      try {
+        const handle = await service.mirrorInstance.raw();
+        handle
+          .prepare(
+            `INSERT INTO reserved (
+            n_number, registrant, street, city, state, zip,
+            type_reservation_code, reserve_date, n_number_for_change
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            '100FZ',
+            'PRIVATE RESERVER NAME',
+            '99 SECRET AVE',
+            'PRIVATEVILLE',
+            'WA',
+            '98101',
+            tr,
+            '2026-12-03',
+            '12345',
+          );
+
+        const lookup = await service.lookupRegistration('N12345', ctx);
+        const status = await service.getRegistrationStatus('N12345', ctx);
+        const expected = {
+          nNumber: 'N100FZ',
+          typeReservation: { code: tr, label },
+          reserveDate: '2026-12-03',
+        };
+        expect(lookup?.pendingNNumberChange).toEqual(expected);
+        expect(status.recordType).toBe('active');
+        if (status.recordType === 'active') {
+          expect(status.pendingNNumberChange).toEqual(expected);
+        }
+        // Zero registrant/address PII from reserved in either redaction mode.
+        const serialized = `${JSON.stringify(lookup)}\n${JSON.stringify(status)}`;
+        expect(serialized).not.toContain('PRIVATE RESERVER');
+        expect(serialized).not.toContain('99 SECRET AVE');
+        expect(serialized).not.toContain('PRIVATEVILLE');
+      } finally {
+        await service.mirrorInstance.close();
+      }
+    },
+  );
+
+  it('omits pendingNNumberChange when unreferenced and breaks ties by latest reserve_date then lowest rowid', async () => {
+    const service = await makeService(false);
+    try {
+      // Unreferenced active mark omits pendingNNumberChange.
+      expect(await service.lookupRegistration('N5RP', ctx)).not.toHaveProperty(
+        'pendingNNumberChange',
+      );
+      expect(await service.getRegistrationStatus('N5RP', ctx)).not.toHaveProperty(
+        'pendingNNumberChange',
+      );
+
+      const handle = await service.mirrorInstance.raw();
+      const insert = handle.prepare(
+        `INSERT INTO reserved (n_number, registrant, street, type_reservation_code, reserve_date, n_number_for_change)
+         VALUES (?, 'SECRET RESERVER', '1 SECRET WAY', ?, ?, '12345')`,
+      );
+      insert.run('100AA', 'NC', '2026-11-01');
+      insert.run('100BB', 'NC', '2026-12-03');
+      insert.run('100CC', 'CE', '2026-12-03');
+
+      // Latest reserve_date (2026-12-03) wins, and among ties the lowest rowid (100BB) wins.
+      const lookup = await service.lookupRegistration('N12345', ctx);
+      expect(lookup?.pendingNNumberChange).toEqual({
+        nNumber: 'N100BB',
+        typeReservation: { code: 'NC', label: 'N-Number change in process' },
+        reserveDate: '2026-12-03',
+      });
+      // Even with redactOwnerPii = false, reserved registrant/address must NOT leak into pendingNNumberChange.
+      expect(JSON.stringify(lookup?.pendingNNumberChange)).not.toContain('SECRET');
+    } finally {
+      await service.mirrorInstance.close();
+    }
+  });
+});
+
+describe('RegistryService — recentDocuments generation gate (#62)', () => {
+  it('omits recentDocuments pre-refresh and returns ordered filings across all four record types once loaded', async () => {
+    const service = await makeService(true);
+    try {
+      // Pre-refresh (no registry_doc_index row): omitted for all four record types.
+      for (const nNumber of ['N12345', 'N404ER', 'N777RZ', 'N99999']) {
+        expect(await service.getRegistrationStatus(nNumber, ctx)).not.toHaveProperty(
+          'recentDocuments',
+        );
+      }
+
+      const handle = await service.mirrorInstance.raw();
+      handle.exec(`
+        INSERT INTO registry_generation (id, owner, generation, loading, data_as_of)
+          VALUES (1, 'fixture', 5, 0, '2026-12-22')
+          ON CONFLICT(id) DO UPDATE SET generation = 5, loading = 0;
+        INSERT INTO registry_doc_index (id, generation) VALUES (1, 5);
+        INSERT INTO doc_index (n_number, doc_id, received_date, processing_date, doc_type_code) VALUES
+          ('12345', '', '', '2026-12-01', 'DIS'),
+          ('12345', 'ID-2', '2026-12-18', '2026-12-18', 'BOS'),
+          ('12345', 'ID-1', '2026-12-18', '2026-12-19', 'REL'),
+          ('12345', 'ID-0', '2026-12-10', NULL, 'CSC');
+      `);
+
+      const active = await service.getRegistrationStatus('N12345', ctx);
+      expect(active.recentDocuments).toEqual([
+        {
+          documentId: 'ID-1',
+          documentType: { code: 'REL', label: 'Lien Release' },
+          receivedDate: '2026-12-18',
+          processingDate: '2026-12-19',
+        },
+        {
+          documentId: 'ID-2',
+          documentType: { code: 'BOS', label: 'Evidence of Ownership' },
+          receivedDate: '2026-12-18',
+          processingDate: '2026-12-18',
+        },
+        {
+          documentId: 'ID-0',
+          documentType: { code: 'CSC', label: 'Evidence of Ownership with Lien' },
+          receivedDate: '2026-12-10',
+        },
+        // Undated receivedDate sorts last and omits receivedDate & documentId.
+        {
+          documentType: { code: 'DIS', label: 'Disclaimer' },
+          processingDate: '2026-12-01',
+        },
+      ]);
+
+      // Marks with no filings return [] across deregistered, reserved, and unknown.
+      for (const nNumber of ['N404ER', 'N777RZ', 'N99999']) {
+        const res = await service.getRegistrationStatus(nNumber, ctx);
+        expect(res.recentDocuments).toEqual([]);
+      }
+    } finally {
+      await service.mirrorInstance.close();
+    }
+  });
+});

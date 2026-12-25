@@ -14,6 +14,7 @@ import {
   decodeAirworthinessClass,
   decodeApprovedOperations,
   decodeBuilderCert,
+  decodeDocumentType,
   decodeFractionalOwner,
   decodeRegion,
   decodeStatusCode,
@@ -23,6 +24,11 @@ import {
   decodeTypeReservation,
   decodeWeightClass,
 } from './decode.js';
+import {
+  type EngineTypeSearchFilters,
+  type EngineTypeSearchPage,
+  readEngineTypes,
+} from './engine-search.js';
 import {
   cleanField,
   displayNNumber,
@@ -35,30 +41,48 @@ import {
   CANCELLATION_SOURCE,
   cancellationColumns,
   cancellationConditions,
+  findExportCountryMiss,
+  normalizeExportCountry,
   REGISTRATION_REFERENCE_JOIN,
   readAircraftTypes,
+  readCancellationGroups,
   readCancellations,
+  readRegistrationGroups,
   readRegistrations,
+  validateGroupBy,
+  visibleKitManufacturer,
+  visibleKitModel,
   visibleManufacturer,
   visibleModel,
 } from './registry-search.js';
 import { type RegistrySnapshot, withRegistrySnapshot } from './registry-snapshot.js';
 import {
   AIRCRAFT_REF_TABLE,
+  DOC_INDEX_TABLE,
   ENGINE_REF_TABLE,
   REGISTRATION_TABLE,
+  REGISTRY_DOC_INDEX_TABLE,
+  REGISTRY_GENERATION_TABLE,
   RESERVED_TABLE,
 } from './schema.js';
 import {
   type AircraftTypeRecord,
   type AircraftTypeSearchFilters,
   type AircraftTypeSummary,
+  type CancellationGroup,
+  type CancellationGroupByDimension,
   type CancellationRecord,
   type CancellationSearchFilters,
+  type CancellationSearchPage,
   type CancellationSummary,
   type CodedValue,
   compact,
+  type GroupedSearchPage,
   type OwnerDetail,
+  type PendingNNumberChange,
+  type RecentDocumentRecord,
+  type RegistrationGroup,
+  type RegistrationGroupByDimension,
   type RegistrationRecord,
   type RegistrationSearchFilters,
   type RegistrationStatusResult,
@@ -182,16 +206,18 @@ export class RegistryService {
       const row = handle
         .prepare<Row>(
           `SELECT r.*, ${visibleManufacturer('r.make', this.redactOwnerPii)} AS visible_make,
-                ref.mfr AS reference_make,
-                ${visibleManufacturer('ref.mfr', this.redactOwnerPii)} AS visible_reference_make,
                 ${visibleModel('r.model', this.redactOwnerPii)} AS visible_model,
+                ${visibleKitManufacturer(this.redactOwnerPii)} AS visible_kit_mfr,
+                ${visibleKitModel(this.redactOwnerPii)} AS visible_kit_model,
                 engine.horsepower, engine.thrust
            FROM ${REGISTRATION_TABLE} AS r ${REGISTRATION_REFERENCE_JOIN}
            LEFT JOIN ${ENGINE_REF_TABLE} AS engine ON engine.code = r.eng_mfr_mdl_code
           WHERE r.n_number = ?`,
         )
         .get(nNumber);
-      return row ? this.toRegistrationRecord(row) : undefined;
+      if (!row) return;
+      const pendingNNumberChange = this.readPendingNNumberChange(handle, nNumber);
+      return this.toRegistrationRecord(row, pendingNNumberChange);
     }, onSnapshot);
   }
 
@@ -231,6 +257,25 @@ export class RegistryService {
     }, onSnapshot);
   }
 
+  /** Group and count active registrations matching the supplied filters. */
+  searchRegistrationGroups(
+    filters: RegistrationSearchFilters & { groupBy: readonly RegistrationGroupByDimension[] },
+    ctx: Context,
+    onSnapshot?: SnapshotObserver,
+  ): Promise<GroupedSearchPage<RegistrationGroup>> {
+    return this.read((handle) => {
+      const code = filters.manufacturerModelCode?.trim().toUpperCase();
+      if (code && !isValidAircraftCode(code)) this.failInvalidCode(code);
+      ctx.log.debug('Grouping registrations', {
+        groupBy: filters.groupBy,
+        limit: filters.limit,
+        offset: filters.offset,
+      });
+      const page = readRegistrationGroups(handle, filters, this.redactOwnerPii, code);
+      return { ...page, items: page.items.map((row) => this.toRegistrationGroup(row)) };
+    }, onSnapshot);
+  }
+
   /** Search the aircraft reference table via its FTS index + optional filters. */
   searchAircraftTypes(
     filters: AircraftTypeSearchFilters,
@@ -244,6 +289,33 @@ export class RegistryService {
     }, onSnapshot);
   }
 
+  /** Search the engine reference table by model and optional manufacturer, ranked by active registrations. */
+  searchEngineTypes(
+    filters: EngineTypeSearchFilters,
+    ctx: Context,
+    onSnapshot?: SnapshotObserver,
+  ): Promise<EngineTypeSearchPage> {
+    return this.read((handle) => {
+      ctx.log.debug('Searching engine types', { limit: filters.limit, offset: filters.offset });
+      return readEngineTypes(handle, filters);
+    }, onSnapshot);
+  }
+
+  /** Validate and normalize cancellation filters before reading the mirror. */
+  private prepareCancellationSearch(filters: CancellationSearchFilters) {
+    const code = filters.manufacturerModelCode?.trim().toUpperCase() || undefined;
+    if (code && !isValidAircraftCode(code) && !MANUFACTURER_MODEL_PREFIX.test(code)) {
+      this.failInvalidCode(
+        code,
+        '5 uppercase alphanumeric characters for every series of one manufacturer and model (e.g. "20727"), or 6–7 for one exact code (e.g. "2072714")',
+      );
+    }
+    return {
+      exportCountry: normalizeExportCountry(filters.exportCountry),
+      match: cancellationConditions(filters, code),
+    };
+  }
+
   /**
    * Search DEREG cancellation rows by serial number, manufacturer/model code,
    * export country or cancel-date range, newest first. Filters are AND-combined
@@ -254,19 +326,51 @@ export class RegistryService {
     filters: CancellationSearchFilters,
     ctx: Context,
     onSnapshot?: SnapshotObserver,
-  ): Promise<SearchPage<CancellationSummary>> {
-    const code = filters.manufacturerModelCode?.trim().toUpperCase() || undefined;
-    if (code && !isValidAircraftCode(code) && !MANUFACTURER_MODEL_PREFIX.test(code)) {
-      this.failInvalidCode(
-        code,
-        '5 uppercase alphanumeric characters for every series of one manufacturer and model (e.g. "20727"), or 6–7 for one exact code (e.g. "2072714")',
-      );
-    }
-    const match = cancellationConditions(filters, code);
+  ): Promise<CancellationSearchPage> {
+    const { exportCountry, match } = this.prepareCancellationSearch(filters);
     return await this.read((handle) => {
       ctx.log.debug('Searching cancellations', { limit: filters.limit, offset: filters.offset });
       const page = readCancellations(handle, match, this.redactOwnerPii, filters);
-      return { ...page, items: page.items.map((row) => this.toCancellationSummary(row)) };
+      const items = page.items.map((row) => this.toCancellationSummary(row));
+      if (page.totalCount === 0 && exportCountry) {
+        const exportCountryMiss = findExportCountryMiss(handle, exportCountry);
+        if (exportCountryMiss) return { ...page, items, exportCountryMiss };
+      }
+      return { ...page, items };
+    }, onSnapshot);
+  }
+
+  /**
+   * Group and count DEREG cancellation rows matching the supplied filters.
+   * Caller-input errors (`invalid_code`, `invalid_date`, `no_filters`,
+   * `invalid_date_range`, `invalid_group_by`) are raised before the mirror is read.
+   */
+  async searchCancellationGroups(
+    filters: CancellationSearchFilters & { groupBy: readonly CancellationGroupByDimension[] },
+    ctx: Context,
+    onSnapshot?: SnapshotObserver,
+  ): Promise<GroupedSearchPage<CancellationGroup>> {
+    const { exportCountry, match } = this.prepareCancellationSearch(filters);
+    validateGroupBy(filters.groupBy);
+    return await this.read((handle) => {
+      ctx.log.debug('Grouping cancellations', {
+        groupBy: filters.groupBy,
+        limit: filters.limit,
+        offset: filters.offset,
+      });
+      const page = readCancellationGroups(
+        handle,
+        match,
+        filters.groupBy,
+        this.redactOwnerPii,
+        filters,
+      );
+      const items = page.items.map((row) => this.toCancellationGroup(row));
+      if (page.totalCount === 0 && exportCountry) {
+        const exportCountryMiss = findExportCountryMiss(handle, exportCountry);
+        if (exportCountryMiss) return { ...page, items, exportCountryMiss };
+      }
+      return { ...page, items };
     }, onSnapshot);
   }
 
@@ -289,6 +393,70 @@ export class RegistryService {
     }, onSnapshot);
   }
 
+  /**
+   * Look up a reservation whose `n_number_for_change` targets this active mark.
+   * Selects only non-PII reservation fields so registrant/address never leak in
+   * either redaction mode.
+   */
+  private readPendingNNumberChange(
+    handle: SqliteHandle,
+    nNumber: string,
+  ): PendingNNumberChange | undefined {
+    const row = handle
+      .prepare<Row>(
+        `SELECT n_number, type_reservation_code, reserve_date
+         FROM ${RESERVED_TABLE}
+         WHERE n_number_for_change = ?
+         ORDER BY reserve_date DESC, rowid
+         LIMIT 1`,
+      )
+      .get(nNumber);
+    const reservedNumber = row ? str(row, 'n_number') : undefined;
+    if (!row || !reservedNumber) return;
+    return compact<PendingNNumberChange>({
+      nNumber: displayNNumber(reservedNumber),
+      typeReservation: coded(str(row, 'type_reservation_code'), decodeTypeReservation),
+      reserveDate: str(row, 'reserve_date'),
+    });
+  }
+
+  /**
+   * Read recently filed Type 1 DOCINDEX documents for `nNumber` when `doc_index`
+   * was loaded for the served generation; returns `undefined` otherwise so
+   * pre-refresh, DOCINDEX-free, or older-release mirrors omit the field.
+   */
+  private readRecentDocuments(
+    handle: SqliteHandle,
+    nNumber: string,
+  ): RecentDocumentRecord[] | undefined {
+    const loaded = handle
+      .prepare(
+        `SELECT 1
+         FROM ${REGISTRY_DOC_INDEX_TABLE} AS d
+         JOIN ${REGISTRY_GENERATION_TABLE} AS g
+           ON g.id = 1 AND g.generation = d.generation
+         WHERE d.id = 1`,
+      )
+      .get();
+    if (!loaded) return;
+    const rows = handle
+      .prepare<Row>(
+        `SELECT doc_id, doc_type_code, received_date, processing_date
+         FROM ${DOC_INDEX_TABLE}
+         WHERE n_number = ?
+         ORDER BY NULLIF(received_date, '') DESC, NULLIF(processing_date, '') DESC, doc_type_code, doc_id`,
+      )
+      .all(nNumber);
+    return rows.map((row) =>
+      compact<RecentDocumentRecord>({
+        documentId: str(row, 'doc_id'),
+        documentType: coded(str(row, 'doc_type_code'), decodeDocumentType),
+        receivedDate: str(row, 'received_date'),
+        processingDate: str(row, 'processing_date'),
+      }),
+    );
+  }
+
   private readRegistrationStatus(handle: SqliteHandle, nNumber: string): RegistrationStatusResult {
     const history = handle
       .prepare<Row>(
@@ -298,10 +466,12 @@ export class RegistryService {
       )
       .all(nNumber);
     const cancellations = history.map((row) => this.toCancellationRecord(row));
+    const recentDocuments = this.readRecentDocuments(handle, nNumber);
     const current = {
       nNumber,
       nNumberDisplay: displayNNumber(nNumber),
       cancellations: cancellations.length > 0 ? cancellations : undefined,
+      recentDocuments,
     };
 
     const active = handle
@@ -322,6 +492,7 @@ export class RegistryService {
         certIssueDate: str(active, 'cert_issue_date'),
         expirationDate: str(active, 'expiration_date'),
         airworthinessDate: str(active, 'airworthiness_date'),
+        pendingNNumberChange: this.readPendingNNumberChange(handle, nNumber),
       });
     }
 
@@ -356,34 +527,28 @@ export class RegistryService {
       });
     }
 
-    return { recordType: 'unknown', nNumber, nNumberDisplay: current.nNumberDisplay };
+    return compact<Extract<RegistrationStatusResult, { recordType: 'unknown' }>>({
+      recordType: 'unknown',
+      nNumber,
+      nNumberDisplay: current.nNumberDisplay,
+      recentDocuments,
+    });
   }
 
   // --- Row → domain mappers ---
 
   /**
-   * Map a `registration` row to a full decoded record, redacting owner PII. A kit
-   * manufacturer or kit model that repeats a withheld make or model is withheld
-   * with it, compared without case.
+   * Map a `registration` row to a full decoded record, redacting owner PII.
+   * Make, model, kit manufacturer, and kit model arrive pre-gated through the
+   * shared SQL visibility projections in `registry-search.ts`.
    */
-  private toRegistrationRecord(row: Row): RegistrationRecord {
+  private toRegistrationRecord(
+    row: Row,
+    pendingNNumberChange?: PendingNNumberChange,
+  ): RegistrationRecord {
     const nNumber = String(row.n_number);
     const make = str(row, 'visible_make');
     const model = str(row, 'visible_model');
-    const kitManufacturer = str(row, 'kit_mfr');
-    const kitName = kitManufacturer?.toUpperCase();
-    const hiddenKit =
-      this.redactOwnerPii &&
-      kitName !== undefined &&
-      ((!str(row, 'visible_reference_make') &&
-        kitName === str(row, 'reference_make')?.toUpperCase()) ||
-        (!make && kitName === str(row, 'make')?.toUpperCase()));
-    const kitModel = str(row, 'kit_model');
-    const hiddenKitModel =
-      this.redactOwnerPii &&
-      !model &&
-      kitModel !== undefined &&
-      kitModel.toUpperCase() === str(row, 'model')?.toUpperCase();
     const classCode = str(row, 'airworthiness_class_code');
     const rawOperations = row.approved_operations_raw;
     return compact<RegistrationRecord>({
@@ -420,8 +585,9 @@ export class RegistryService {
       modeSCodeOctal: str(row, 'mode_s_code_octal'),
       modeSCodeHex: str(row, 'mode_s_code_hex'),
       uniqueId: str(row, 'unique_id'),
-      kitManufacturer: hiddenKit ? undefined : kitManufacturer,
-      kitModel: hiddenKitModel ? undefined : kitModel,
+      kitManufacturer: str(row, 'visible_kit_mfr'),
+      kitModel: str(row, 'visible_kit_model'),
+      pendingNNumberChange,
       owner: this.redactOwnerPii ? undefined : this.buildOwnerDetail(row),
     });
   }
@@ -475,6 +641,8 @@ export class RegistryService {
       airworthinessClass: coded(str(row, 'airworthiness_class_code'), decodeAirworthinessClass),
       certIssueDate: str(row, 'cert_issue_date'),
       expirationDate: str(row, 'expiration_date'),
+      kitManufacturer: str(row, 'visible_kit_mfr'),
+      kitModel: str(row, 'visible_kit_model'),
       ownerName: this.redactOwnerPii ? undefined : str(row, 'owner_name'),
     });
   }
@@ -539,6 +707,37 @@ export class RegistryService {
       ...this.toCancellationRecord(row),
       yearManufactured: numZeroAsBlank(row, 'year_mfr'),
       modeSCodeHex: str(row, 'mode_s_code_hex'),
+    });
+  }
+
+  /** Map one grouped registration row, decoding coded dimensions and omitting missing ones. */
+  private toRegistrationGroup(row: Row): RegistrationGroup {
+    return compact<RegistrationGroup>({
+      state: str(row, 'state'),
+      status: coded(str(row, 'status'), decodeStatusCode),
+      aircraftType: coded(str(row, 'aircraftType'), decodeTypeAircraft),
+      airworthinessClass: coded(str(row, 'airworthinessClass'), decodeAirworthinessClass),
+      yearManufactured: num(row, 'yearManufactured'),
+      manufacturerModelCode: str(row, 'manufacturerModelCode'),
+      make: str(row, 'visible_make'),
+      model: str(row, 'visible_model'),
+      engineManufacturerModelCode: str(row, 'engineManufacturerModelCode'),
+      count: num(row, 'count') ?? 0,
+    });
+  }
+
+  /** Map one grouped cancellation row, decoding coded dimensions and omitting missing ones. */
+  private toCancellationGroup(row: Row): CancellationGroup {
+    return compact<CancellationGroup>({
+      exportCountry: str(row, 'exportCountry'),
+      cancelYear: num(row, 'cancelYear'),
+      status: coded(str(row, 'status'), decodeStatusCode),
+      airworthinessClass: coded(str(row, 'airworthinessClass'), decodeAirworthinessClass),
+      yearManufactured: num(row, 'yearManufactured'),
+      manufacturerModelCode: str(row, 'manufacturerModelCode'),
+      make: str(row, 'visible_make'),
+      model: str(row, 'visible_model'),
+      count: num(row, 'count') ?? 0,
     });
   }
 }
