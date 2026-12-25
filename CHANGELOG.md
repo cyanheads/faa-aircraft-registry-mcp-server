@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-25
+
+Added engine-type search, grouped registration and cancellation counts, recent DOCINDEX filings, status and kit-manufacturer filters, and a 1,000-row page ceiling.
+
 ## [0.3.1](changelog/0.3.x/0.3.1.md) — 2026-12-10
 
 Search results now include registration certificate dates, and public kit models stay visible under owner redaction.

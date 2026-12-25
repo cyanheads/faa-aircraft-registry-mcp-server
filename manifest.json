@@ -1,9 +1,9 @@
 {
   "manifest_version": "0.3",
   "name": "faa-aircraft-registry-mcp-server",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "license": "Apache-2.0",
-  "description": "Offline, keyless lookup of the US civil aircraft registry (FAA Releasable Aircraft Database) — decode an N-number to aircraft, engine, status, and owner; search by owner, type, or state; search cancellations by serial, model code, export country, or date.",
+  "description": "Offline, keyless lookup of the US civil aircraft registry (FAA Releasable Aircraft Database) — decode an N-number to aircraft, engine, status, and owner; search and group registrations and cancellations; search aircraft and engine types; check recent filings.",
   "author": { "name": "cyanheads" },
   "repository": {
     "type": "git",
@@ -40,7 +40,7 @@
     "faa_clamp_limits": {
       "type": "string",
       "title": "Clamp search page sizes",
-      "description": "Clamp search page sizes above 200 by default. Set to false to reject larger limits.",
+      "description": "Clamp search page sizes above 1000 by default. Set to false to reject larger limits.",
       "default": "true",
       "required": false
     }

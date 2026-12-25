@@ -1,7 +1,7 @@
 {
   "name": "faa-aircraft-registry-mcp-server",
-  "version": "0.3.1",
-  "description": "Decode N-numbers to aircraft, engine, status, and owner, search the US civil aircraft registry by owner, type, or state, and search cancellations by serial, model code, export country, or date — offline, keyless.",
+  "version": "0.4.0",
+  "description": "Decode N-numbers to aircraft, engine, status, and owner, search and group US civil aircraft registrations and cancellations, and search aircraft and engine types — offline, keyless.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -14,8 +14,8 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "faa-aircraft-registry-mcp-server",
-    "shortDescription": "Decode N-numbers to aircraft, engine, status, and owner, search the US civil aircraft registry by owner, type, or state, and search cancellations by serial, model code, export country, or date — offline, keyless.",
-    "longDescription": "Offline lookup of the US civil aircraft registry from the FAA's public-domain Releasable Aircraft Database, indexed locally as SQLite + FTS5. Decode an N-number to its aircraft, engine, year, status, and owner; search by owner, make/model, state, type, or Mode S code; search cancellations by serial, model code, export country, or cancel date; decode manufacturer/engine codes to specs; and resolve active/deregistered/reserved status. Keyless with no runtime network. Owner PII is redacted by default.",
+    "shortDescription": "Decode N-numbers to aircraft, engine, status, and owner, search and group US civil aircraft registrations and cancellations, and search aircraft and engine types — offline, keyless.",
+    "longDescription": "Offline lookup of the US civil aircraft registry from the FAA's public-domain Releasable Aircraft Database, indexed locally as SQLite + FTS5. Decode an N-number to its aircraft, engine, year, status, pending N-number change, and owner; search or group registrations by owner, make/model, kit manufacturer, code, status, state, type, or Mode S code; search or group cancellations by serial, model code, export country, or cancel date; search aircraft and engine reference tables; and resolve active/deregistered/reserved status with recent filings. Keyless with no runtime network. Owner PII is redacted by default.",
     "developerName": "cyanheads",
     "category": "government data",
     "capabilities": ["Read"],

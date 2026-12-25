@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/faa-aircraft-registry-mcp-server",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "mcpName": "io.github.cyanheads/faa-aircraft-registry-mcp-server",
   "description": "Decode N-numbers to aircraft, engine, status, and owner; search and group US civil aircraft registrations and cancellations; search aircraft and engine types; resolve status and recent filings — offline via MCP. STDIO or Streamable HTTP.",
   "type": "module",

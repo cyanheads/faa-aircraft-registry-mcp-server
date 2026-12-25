@@ -1,10 +1,10 @@
 # Developer Protocol
 
 **Server:** faa-aircraft-registry-mcp-server
-**Version:** 0.3.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Version:** 0.4.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0 (protocol revisions 2026-07-28 and 2025-*)
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0 (protocol revisions 2026-07-28 and 2025-*)
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -37,7 +37,7 @@ An offline lookup server for the US civil aircraft registry. It indexes the FAA'
 
 ## Patterns
 
-All six tools are read-only, `openWorldHint: false` (no live network), and declare typed error contracts. Definitions live in `src/mcp-server/tools/definitions/`; the shared registration record schema + `format()` live in `_schemas.ts` (reused by the lookup tool and the resource), beside the cancellation row shared by the status and cancellation-search tools.
+All seven tools are read-only, `openWorldHint: false` (no live network), and declare typed error contracts. Definitions live in `src/mcp-server/tools/definitions/`; the shared registration record schema + `format()` live in `_schemas.ts` (reused by the lookup tool and the resource), beside the cancellation row shared by the status and cancellation-search tools.
 
 ### Tool
 
@@ -210,7 +210,7 @@ This server is read-only over the local mirror and explicitly stateless: no `ctx
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it; this server's `invalid_n_number` and `invalid_code` entries carry it, since `registry-service` raises both. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it; this server's service-layer validation entries (such as `invalid_n_number`, `invalid_code`, `invalid_status`, `invalid_group_by`, and `invalid_model`) carry it, since the registry service layer raises them. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -265,11 +265,12 @@ src/
   services/
     registry/
       registry-service.ts               # lookup/status queries and domain mapping with output redaction
-      registry-search.ts                # SQL/FTS search, cancellation search, exact serial filter, manufacturer and model matching gates
+      registry-search.ts                # SQL/FTS search, grouped counts, cancellation search, exact serial/status/kit filters, visibility gates
+      engine-search.ts                  # normalized engine-reference search over engine_ref with active registration counts
       registry-mirror.ts                # mirror construction and raw-writer lease binding
       registry-snapshot.ts              # transactional readiness, source date and query snapshot
       builder-classification.ts         # registrant evidence for builder and model redaction
-      ingest.ts                         # sync ingester: download ZIP → parse MASTER (single or MASTER-1..9) + ACFTREF/ENGINE/DEREG/RESERVED → pre-join
+      ingest.ts                         # sync ingester: download ZIP → parse MASTER (single or MASTER-1..9) + ACFTREF/ENGINE/DEREG/RESERVED + optional DOCINDEX → pre-join
       zip.ts  csv.ts                     # ZIP extraction + comma-delimited parsing
       decode.ts                         # static decode maps (status, type, region, category, …) applied at query time
       normalize.ts                      # N-number normalizer (strip leading N or N-, uppercase)
@@ -280,11 +281,12 @@ src/
     tools/definitions/
       _schemas.ts                       # shared registration-record schema + format() (lookup tool + resource); cancellation row (status + cancellation search)
       lookup-registration.tool.ts       # the 80% tool
-      get-registration-status.tool.ts   # cross-file status resolver (active/deregistered/reserved/unknown)
-      search-registrations.tool.ts      # FTS5 search of active registrations
-      search-cancellations.tool.ts      # indexed search of DEREG cancellation rows by serial, code, export country, date
+      get-registration-status.tool.ts   # cross-file status resolver (active/deregistered/reserved/unknown) + pending change + recent filings
+      search-registrations.tool.ts      # FTS5/indexed search and grouped counts over the active registry file (MASTER)
+      search-cancellations.tool.ts      # indexed search and grouped counts over DEREG cancellation rows
       search-aircraft-types.tool.ts     # FTS5 search of the aircraft reference table
       get-aircraft-type.tool.ts         # decode a 6–7-character mfr/model/series code
+      search-engine-types.tool.ts       # search ENGINE reference rows by model/make with active registration counts
     resources/definitions/
       registration.resource.ts          # faa://registration/{nNumber} (shares the lookup record schema)
   cli/

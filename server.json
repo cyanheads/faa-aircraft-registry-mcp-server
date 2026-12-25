@@ -1,12 +1,12 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/faa-aircraft-registry-mcp-server",
-  "description": "Offline, keyless US civil aircraft registry — decode N-numbers, search records and cancellations.",
+  "description": "Offline US civil aircraft registry — decode N-numbers; search records, engines, and cancellations.",
   "repository": {
     "url": "https://github.com/cyanheads/faa-aircraft-registry-mcp-server",
     "source": "github"
   },
-  "version": "0.3.1",
+  "version": "0.4.0",
   "remotes": [
     {
       "type": "streamable-http",
@@ -19,7 +19,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/faa-aircraft-registry-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "environmentVariables": [
         {
           "name": "FAA_REDACT_OWNER_PII",
@@ -37,7 +37,7 @@
         },
         {
           "name": "FAA_CLAMP_LIMITS",
-          "description": "Clamp search page sizes above 200 by default. Set to false to reject larger limits.",
+          "description": "Clamp search page sizes above 1000 by default. Set to false to reject larger limits.",
           "format": "string",
           "isRequired": false,
           "default": "true"
@@ -66,7 +66,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/faa-aircraft-registry-mcp-server",
       "runtimeHint": "npx",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "environmentVariables": [
         {
           "name": "MCP_TRANSPORT_TYPE",
@@ -90,7 +90,7 @@
         },
         {
           "name": "FAA_CLAMP_LIMITS",
-          "description": "Clamp search page sizes above 200 by default. Set to false to reject larger limits.",
+          "description": "Clamp search page sizes above 1000 by default. Set to false to reject larger limits.",
           "format": "string",
           "isRequired": false,
           "default": "true"

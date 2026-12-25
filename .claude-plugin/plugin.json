@@ -1,8 +1,8 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "faa-aircraft-registry-mcp-server",
-  "version": "0.3.1",
-  "description": "Decode N-numbers to aircraft, engine, status, and owner, search the US civil aircraft registry by owner, type, or state, and search cancellations by serial, model code, export country, or date — offline, keyless.",
+  "version": "0.4.0",
+  "description": "Decode N-numbers to aircraft, engine, status, and owner, search and group US civil aircraft registrations and cancellations, and search aircraft and engine types — offline, keyless.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -16,7 +16,7 @@
     "faa_clamp_limits": {
       "type": "string",
       "title": "Clamp search page sizes",
-      "description": "Clamp search page sizes above 200 by default. Set to false to reject larger limits.",
+      "description": "Clamp search page sizes above 1000 by default. Set to false to reject larger limits.",
       "default": "true",
       "required": false
     }

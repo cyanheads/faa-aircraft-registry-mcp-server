@@ -1,6 +1,6 @@
 # faa-aircraft-registry-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 10:06:55
+Generated on: 2026-12-25 15:45:16
 
 ```text
 faa-aircraft-registry-mcp-server/
@@ -27,6 +27,7 @@ faa-aircraft-registry-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
+│   ├── 0.4.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -167,6 +168,7 @@ faa-aircraft-registry-mcp-server/
 │   │   │       ├── lookup-registration.tool.ts
 │   │   │       ├── search-aircraft-types.tool.ts
 │   │   │       ├── search-cancellations.tool.ts
+│   │   │       ├── search-engine-types.tool.ts
 │   │   │       └── search-registrations.tool.ts
 │   │   └── _mirror-errors.ts
 │   ├── services/
@@ -174,6 +176,7 @@ faa-aircraft-registry-mcp-server/
 │   │       ├── builder-classification.ts
 │   │       ├── csv.ts
 │   │       ├── decode.ts
+│   │       ├── engine-search.ts
 │   │       ├── ingest.ts
 │   │       ├── mode-s.ts
 │   │       ├── normalize.ts
@@ -194,6 +197,8 @@ faa-aircraft-registry-mcp-server/
 │   │   ├── make-zip.ts
 │   │   ├── signal-mirror-writer.ts
 │   │   └── stdio-client.ts
+│   ├── helpers/
+│   │   └── sqlite-plan.ts
 │   ├── integration/
 │   │   ├── builder-classification.int.test.ts
 │   │   ├── startup.int.test.ts
@@ -208,6 +213,8 @@ faa-aircraft-registry-mcp-server/
 │   ├── services/
 │   │   ├── csv.test.ts
 │   │   ├── decode.test.ts
+│   │   ├── engine-search.test.ts
+│   │   ├── group-by.test.ts
 │   │   ├── ingest.test.ts
 │   │   ├── mode-s.test.ts
 │   │   ├── normalize.test.ts
@@ -241,6 +248,7 @@ faa-aircraft-registry-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
