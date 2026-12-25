@@ -57,16 +57,33 @@ export function normalizeExactFilter(
   return value;
 }
 
+const TYPOGRAPHIC_PUNCTUATION = /[\u2010-\u2015\u2212\u2018\u2019\u00A0\u202F]/g;
+
+/**
+ * Fold copy-pasted typographic punctuation to ASCII (`U+2010`–`U+2015` and
+ * `U+2212` → `-`, `U+2018`–`U+2019` → `'`, `U+00A0` and `U+202F` → ` `) so
+ * exact-match FAA filters accept PDF and web punctuation without loosening
+ * significant punctuation.
+ */
+export function foldTypographic(value: string): string {
+  return value.replace(TYPOGRAPHIC_PUNCTUATION, (char) => {
+    if (char === '\u2018' || char === '\u2019') return "'";
+    if (char === '\u00A0' || char === '\u202F') return ' ';
+    return '-';
+  });
+}
+
 /**
  * Canonicalize an N-number to the registry's storage form: uppercase, no
  * whitespace, no leading `N` or `N-`. Accepts `N12345`, `n12345`, `N-12345`,
- * `N - 12345`, or `12345`; only the one hyphen directly after the leading `N`
- * (once whitespace is removed) is dropped, so a hyphen anywhere else stays and
- * fails {@link isValidNNumber}. The FAA stores numbers without the leading N;
- * lookups normalize before hitting the index.
+ * `N - 12345`, `N–12345` (typographic dashes folded before stripping), or
+ * `12345`; only the one hyphen directly after the leading `N` (once whitespace
+ * is removed) is dropped, so a hyphen anywhere else stays and fails
+ * {@link isValidNNumber}. The FAA stores numbers without the leading N; lookups
+ * normalize before hitting the index.
  */
 export function normalizeNNumber(input: string): string {
-  return input.toUpperCase().replace(/\s+/g, '').replace(/^N-?/, '');
+  return foldTypographic(input).toUpperCase().replace(/\s+/g, '').replace(/^N-?/, '');
 }
 
 /** Render the conventional display form with the leading `N`. */
@@ -203,6 +220,44 @@ function designatorSpellings(term: string): { key: string; spellings: string[] }
   return { key: runs.join(' ').toLowerCase(), spellings };
 }
 
+/** Trim non-token characters from the left edge of `term` in O(k) time. */
+function trimLeadingNonToken(term: string): string {
+  let start = 0;
+  while (start < term.length) {
+    const unit = term.charCodeAt(start);
+    const step =
+      unit >= 0xd800 &&
+      unit <= 0xdbff &&
+      start + 1 < term.length &&
+      term.charCodeAt(start + 1) >= 0xdc00 &&
+      term.charCodeAt(start + 1) <= 0xdfff
+        ? 2
+        : 1;
+    if (TOKEN_CHARACTER.test(term.slice(start, start + step))) break;
+    start += step;
+  }
+  return term.slice(start);
+}
+
+/** Trim non-token characters from the right edge of `term` in O(k) time. */
+function trimTrailingNonToken(term: string): string {
+  let end = term.length;
+  while (end > 0) {
+    const unit = term.charCodeAt(end - 1);
+    const step =
+      unit >= 0xdc00 &&
+      unit <= 0xdfff &&
+      end >= 2 &&
+      term.charCodeAt(end - 2) >= 0xd800 &&
+      term.charCodeAt(end - 2) <= 0xdbff
+        ? 2
+        : 1;
+    if (TOKEN_CHARACTER.test(term.slice(end - step, end))) break;
+    end -= step;
+  }
+  return term.slice(0, end);
+}
+
 /**
  * Build a column-scoped FTS5 `MATCH` expression from user-supplied free text.
  * Escaping and scoping are deliberately co-located — a caller cannot obtain an
@@ -212,21 +267,27 @@ function designatorSpellings(term: string): { key: string; spellings: string[] }
  * Each whitespace-separated term is stripped of `"` and re-wrapped in double
  * quotes, making it an FTS5 string literal; that neutralizes every operator (`-`,
  * `*`, `:`, `^`, `{`, `}`, `NEAR`, `AND`, …) so free text cannot break out of the
- * expression. Generated spellings hold only letters, digits and spaces.
+ * expression. Generated intra-term spellings hold only letters, digits and spaces.
  *
  * Terms are AND-ed. A term with no letter or digit is dropped (it would tokenize to
  * an empty phrase that matches nothing), and a repeated term is matched once — AND
  * is idempotent, so both only ever widen a result. In `designator` mode a term with
  * one to {@link MAX_DESIGNATOR_BOUNDARIES} boundaries becomes `("as typed"* OR
- * "<other spelling>"* …)`; the typed form is always an alternative, so no row the
- * term matched as typed is lost. FTS5 applies `*` to a phrase's last token, keeping
- * every spelling a token-prefix match. Expansion stops adding spellings at
- * {@link DESIGNATOR_SPELLING_BUDGET}.
+ * "<other spelling>"* …)`, and each adjacent pair of typed terms is also OR-ed in
+ * as a single joined quoted prefix phrase (`SR 22` → `(("SR"* AND "22"*) OR
+ * ("SR22"*))`) with non-token characters stripped at the join boundary (`SR- 22` →
+ * `"SR22"*`). Adjacency is computed before deduplication so non-adjacent terms are
+ * never paired, duplicate branches and already-present spellings are skipped, and
+ * joined pairs are not re-expanded. FTS5 applies `*` to a phrase's last token,
+ * keeping every spelling a token-prefix match. Both intra-term expansion and
+ * adjacent-pair branches share {@link DESIGNATOR_SPELLING_BUDGET}, counted by added
+ * FTS phrases.
  *
- * The parentheses around the AND-joined terms are load-bearing, not cosmetic:
- * `:` binds tighter than `AND`, so `{make model} : "A" AND "B"` parses as
- * `({make model} : "A") AND "B"` and the second term silently matches every
- * indexed column. `{make model} : ("A" AND "B")` scopes the whole expression.
+ * The outer parentheses around the full expression are load-bearing, not cosmetic:
+ * `:` binds tighter than `AND` and `OR`, so `{make model} : ("A"* AND "B"*) OR
+ * ("AB"*)` would parse the second branch outside the column scope and defeat
+ * single-column redaction rescopes (`make : (...)`, `model : (...)`). Wrapping the
+ * entire expression in `{cols} : ((...) OR (...))` keeps every branch scoped.
  *
  * Returns `undefined` when the input yields no usable terms — emitting
  * `{cols} : ()` is an FTS5 syntax error, so the caller decides what an
@@ -247,29 +308,110 @@ export function toFtsMatch(
       field: 'match',
     });
   }
-  const seen = new Set<string>();
-  const terms: string[] = [];
-  let budget = DESIGNATOR_SPELLING_BUDGET;
-  for (const raw of input.trim().split(/\s+/)) {
-    const term = raw.replace(/"/g, '');
-    if (match === 'whole') {
+  const scope = `{${columns.join(' ')}}`;
+  if (match === 'whole') {
+    const seen = new Set<string>();
+    const terms: string[] = [];
+    for (const raw of input.trim().split(/\s+/)) {
+      const term = raw.replaceAll('"', '');
       const key = term.toLowerCase();
       if (!TOKEN_CHARACTER.test(term) || seen.has(key)) continue;
       seen.add(key);
       terms.push(`"${term}"`);
-      continue;
     }
+    if (terms.length === 0) return;
+    return `${scope} : (${terms.join(' AND ')})`;
+  }
+
+  const seen = new Set<string>();
+  const existingSpellings = new Set<string>();
+  const rawTerms: { term: string; key: string }[] = [];
+  const baseTerms: { key: string; expr: string; phrases: number }[] = [];
+  let budget = DESIGNATOR_SPELLING_BUDGET;
+  let basePhraseTotal = 0;
+
+  for (const raw of input.trim().split(/\s+/)) {
+    const term = raw.replaceAll('"', '');
     const designator = designatorSpellings(term);
-    if (!designator || seen.has(designator.key)) continue;
+    if (!designator) continue;
+    rawTerms.push({ term, key: designator.key });
+    if (seen.has(designator.key)) continue;
     seen.add(designator.key);
     const added = designator.spellings.length - 1;
     if (added === 0 || added > budget) {
-      terms.push(`"${term}"*`);
+      existingSpellings.add(term.toLowerCase());
+      baseTerms.push({ key: designator.key, expr: `"${term}"*`, phrases: 1 });
+      basePhraseTotal += 1;
       continue;
     }
     budget -= added;
-    terms.push(`(${designator.spellings.map((spelling) => `"${spelling}"*`).join(' OR ')})`);
+    for (const spelling of designator.spellings) {
+      existingSpellings.add(spelling.toLowerCase());
+    }
+    const phrases = designator.spellings.length;
+    baseTerms.push({
+      key: designator.key,
+      expr: `(${designator.spellings.map((spelling) => `"${spelling}"*`).join(' OR ')})`,
+      phrases,
+    });
+    basePhraseTotal += phrases;
   }
-  if (terms.length === 0) return;
-  return `{${columns.join(' ')}} : (${terms.join(' AND ')})`;
+  if (baseTerms.length === 0) return;
+
+  const baseBranch = `(${baseTerms.map((t) => t.expr).join(' AND ')})`;
+  const joinedBranches: string[] = [];
+
+  // Every joined branch removes at most two base terms and adds one joined phrase,
+  // so at least (baseTerms.length - 1) phrases are needed; skip the scan in O(1)
+  // when even the smallest branch exceeds the remaining budget.
+  if (rawTerms.length >= 2 && budget > 0 && baseTerms.length - 1 <= budget) {
+    const baseByKey = new Map(baseTerms.map((t) => [t.key, t]));
+    const seenPairs = new Set<string>();
+    const seenBranches = new Set<string>();
+    for (let i = 0; i < rawTerms.length - 1 && budget > 0; i++) {
+      const left = rawTerms[i];
+      const right = rawTerms[i + 1];
+      if (!left || !right) continue;
+      const pairKey = `${left.term}\0${right.term}`;
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+
+      const joined = trimTrailingNonToken(left.term) + trimLeadingNonToken(right.term);
+      const joinedLower = joined.toLowerCase();
+      if (existingSpellings.has(joinedLower)) continue;
+
+      const leftBase = baseByKey.get(left.key);
+      const rightBase = baseByKey.get(right.key);
+      const removedPhrases =
+        left.key === right.key
+          ? (leftBase?.phrases ?? 0)
+          : (leftBase?.phrases ?? 0) + (rightBase?.phrases ?? 0);
+      const branchPhrases = basePhraseTotal - removedPhrases + 1;
+      if (branchPhrases > budget) continue;
+
+      const remainingKeys: string[] = [];
+      const branchParts: string[] = [];
+      let inserted = false;
+      for (const base of baseTerms) {
+        if (base.key === left.key || base.key === right.key) {
+          if (!inserted) {
+            branchParts.push(`"${joined}"*`);
+            inserted = true;
+          }
+          continue;
+        }
+        remainingKeys.push(base.key);
+        branchParts.push(base.expr);
+      }
+      remainingKeys.sort();
+      const branchKey = `${joinedLower}\0${remainingKeys.join('\0')}`;
+      if (seenBranches.has(branchKey)) continue;
+      seenBranches.add(branchKey);
+      budget -= branchPhrases;
+      joinedBranches.push(`(${branchParts.join(' AND ')})`);
+    }
+  }
+
+  if (joinedBranches.length === 0) return `${scope} : ${baseBranch}`;
+  return `${scope} : (${[baseBranch, ...joinedBranches].join(' OR ')})`;
 }
