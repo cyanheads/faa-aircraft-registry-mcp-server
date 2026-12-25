@@ -10,6 +10,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { nonValidStatusNotice } from '@/services/registry/decode.js';
 import { getRegistryService } from '@/services/registry/registry-service.js';
 import { mirrorLoadingError } from '../../_mirror-errors.js';
 import { enrichSnapshot, snapshotEnrichment } from './_response-metadata.js';
@@ -18,7 +19,7 @@ import { formatRegistrationRecord, registrationRecordSchema } from './_schemas.j
 export const lookupRegistrationTool = tool('faa_lookup_registration', {
   title: 'faa-aircraft-registry-mcp-server: lookup registration',
   description:
-    'Decode one US civil aircraft N-number to its full registration record — aircraft make/model, engine, year manufactured, airworthiness, registration status, Mode S (ICAO 24-bit) code, registrant state, and registered owner (when owner-PII redaction is off). Accepts "N12345", "N-12345" or "12345" (the leading N or N- is optional). Returns ownerRedacted: true when owner details were withheld; the registrant state is returned either way. A number that is known but inactive (deregistered or reserved) is not found here — use faa_get_registration_status for its current state.',
+    'Decode one US civil aircraft N-number from the active registry file (MASTER) to its full registration record — aircraft make/model, engine, year manufactured, airworthiness, registration status, any pending N-number change, Mode S (ICAO 24-bit) code, registrant state, and registered owner (when owner-PII redaction is off). The active registry file also holds pending, sold, expired, revoked, and unregistered marks; check status to verify whether the registration is valid. Accepts "N12345", "N-12345" or "12345" (the leading N or N- is optional). Returns ownerRedacted: true when owner details were withheld; the registrant state is returned either way. A number not in the active registry file (deregistered or reserved) is not found here — use faa_get_registration_status for its current state.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({
@@ -39,7 +40,7 @@ export const lookupRegistrationTool = tool('faa_lookup_registration', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The N-number is well-formed but has no active registration.',
+      when: 'The N-number is well-formed but is not in the active registry file.',
       recovery:
         'Call faa_get_registration_status to check whether the number is deregistered or reserved, or faa_search_registrations to find the right N-number.',
     },
@@ -61,9 +62,12 @@ export const lookupRegistrationTool = tool('faa_lookup_registration', {
       dataAsOf = snapshot.dataAsOf;
     });
     if (!record) {
-      throw ctx.fail('not_found', `No active registration for N-number "${input.nNumber}".`);
+      throw ctx.fail(
+        'not_found',
+        `N-number "${input.nNumber}" is not in the active registry file.`,
+      );
     }
-    enrichSnapshot(ctx, dataAsOf);
+    enrichSnapshot(ctx, dataAsOf, nonValidStatusNotice(record.status?.code));
     return record;
   },
 

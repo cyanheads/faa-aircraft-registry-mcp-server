@@ -75,6 +75,25 @@ export const ownerDetailSchema = z
   })
   .describe('Registrant name and address. Present only when FAA_REDACT_OWNER_PII is false.');
 
+/** A pending N-number change reservation referencing an active mark. */
+export const pendingNNumberChangeSchema = z
+  .object({
+    nNumber: z
+      .string()
+      .describe(
+        'Reserved replacement N-number in display form with the leading "N" (e.g. "N100FZ").',
+      ),
+    typeReservation: codedValueSchema
+      .optional()
+      .describe(
+        'Reservation type as code + label (NC, NN, CN, or CE — CE means the N-number change expired).',
+      ),
+    reserveDate: z.string().optional().describe('Date the reservation was made, YYYY-MM-DD.'),
+  })
+  .describe(
+    'Pending N-number change reservation referencing this mark, if any. Report typeReservation because CE indicates an expired change.',
+  );
+
 /** Full active-registration record schema (lookup tool + resource). */
 export const registrationRecordSchema = z.object({
   nNumber: z
@@ -99,7 +118,9 @@ export const registrationRecordSchema = z.object({
     .describe('Aircraft type (e.g. Fixed-wing single-engine) as code + label.'),
   engineType: codedValueSchema
     .optional()
-    .describe('Engine type (e.g. Reciprocating, Turbo-fan) as code + label.'),
+    .describe(
+      "Engine type recorded on the registration record (e.g. Reciprocating, Turbo-fan) as code + label. Reflects the MASTER registration record and can differ from the engine model's reference type.",
+    ),
   engineMake: z.string().optional().describe('Engine manufacturer name.'),
   engineModel: z.string().optional().describe('Engine model name.'),
   engineHorsepower: z.number().positive().optional().describe('Rated horsepower per engine.'),
@@ -154,6 +175,11 @@ export const registrationRecordSchema = z.object({
     .optional()
     .describe('Kit manufacturer (amateur-built aircraft); often blank.'),
   kitModel: z.string().optional().describe('Kit model (amateur-built aircraft); often blank.'),
+  pendingNNumberChange: pendingNNumberChangeSchema
+    .optional()
+    .describe(
+      'Pending N-number change reservation referencing this mark, if any. Report typeReservation because CE indicates an expired change.',
+    ),
   owner: ownerDetailSchema
     .optional()
     .describe('Registrant name/address; present only when redaction is off.'),
@@ -180,6 +206,20 @@ export function codedText(value: CodedValueOutput): string {
 export function renderCoded(label: string, value?: CodedValueOutput): string | undefined {
   if (!value) return;
   return `**${label}:** ${codedText(value)}`;
+}
+
+/** Render a pending N-number change reservation, surfacing every present leaf for format-parity. */
+export function formatPendingNNumberChange(
+  change?: z.infer<typeof pendingNNumberChangeSchema>,
+): string[] {
+  if (!change) return [];
+  const lines: string[] = [`**Pending N-number change:** ${escapeMarkdownInline(change.nNumber)}`];
+  const typeLine = renderCoded('Pending change reservation type', change.typeReservation);
+  if (typeLine) lines.push(typeLine);
+  if (change.reserveDate) {
+    lines.push(`**Pending change reserved:** ${escapeMarkdownInline(change.reserveDate)}`);
+  }
+  return lines;
 }
 
 /**
@@ -239,6 +279,7 @@ export function formatRegistrationRecord(r: RegistrationRecordOutput): string {
       `**Kit:** ${escapeMarkdownInline([r.kitManufacturer, r.kitModel].filter(Boolean).join(' '))}`,
     );
   }
+  for (const line of formatPendingNNumberChange(r.pendingNNumberChange)) push(line);
 
   push(
     r.ownerRedacted

@@ -52,7 +52,7 @@ export const searchAircraftTypesTool = tool('faa_search_aircraft_types', {
       .string()
       .optional()
       .describe(
-        `Aircraft manufacturer or model. Each search term matches a token prefix, such as 172 matching 172S, and hyphenated and joined designators match each other, such as PA28 and PA-28. A search adds up to ${DESIGNATOR_SPELLING_BUDGET} spelling variants, in term order; a term whose variants exceed what remains matches as typed.`,
+        `Aircraft manufacturer or model. Each search term matches a token prefix, such as 172 matching 172S, hyphenated and joined designators match each other, such as PA28 and PA-28, and adjacent space-separated terms also match their joined spelling, such as SR 22 matching SR22 or de Havilland matching DEHAVILLAND. A search adds up to ${DESIGNATOR_SPELLING_BUDGET} spelling variants across intra-term expansions and adjacent-pair joins, in term order; variants that exceed what remains are skipped.`,
       ),
     aircraftType: z
       .string()

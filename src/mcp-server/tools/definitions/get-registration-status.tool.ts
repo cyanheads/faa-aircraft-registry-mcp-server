@@ -16,15 +16,44 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { nonValidStatusNotice } from '@/services/registry/decode.js';
 import { getRegistryService } from '@/services/registry/registry-service.js';
 import { mirrorLoadingError } from '../../_mirror-errors.js';
 import { enrichSnapshot, snapshotEnrichment } from './_response-metadata.js';
-import { cancellationSchema, codedValueSchema, renderCoded } from './_schemas.js';
+import {
+  cancellationSchema,
+  codedValueSchema,
+  formatPendingNNumberChange,
+  pendingNNumberChangeSchema,
+  renderCoded,
+} from './_schemas.js';
+
+const recentDocumentSchema = z
+  .object({
+    documentId: z
+      .string()
+      .optional()
+      .describe('FAA document identifier, omitted when blank on the filing.'),
+    documentType: codedValueSchema
+      .optional()
+      .describe(
+        'Document type (BOS Evidence of Ownership, S/A Security Conveyance, REL Lien Release, DIS Disclaimer, CSC Evidence of Ownership with Lien, CRT Court Documents, REP Repossession) as code + label.',
+      ),
+    receivedDate: z
+      .string()
+      .optional()
+      .describe('Date the filing was received by the FAA, YYYY-MM-DD.'),
+    processingDate: z
+      .string()
+      .optional()
+      .describe('Date the filing was processed by the FAA, YYYY-MM-DD.'),
+  })
+  .describe('One recently filed aircraft ownership or lien document from DOCINDEX.txt.');
 
 export const getRegistrationStatusTool = tool('faa_get_registration_status', {
   title: 'faa-aircraft-registry-mcp-server: get registration status',
   description:
-    'Resolve whether a US civil aircraft N-number is active, reserved, deregistered, or unknown. Includes available registration and airworthiness status and cancellation history for the number. A reassigned number can have cancellations for different aircraft. Accepts "N12345", "N-12345" or "12345".',
+    'Resolve which FAA file holds a US civil aircraft N-number — active (in the active registry file, MASTER), reserved, deregistered, or unknown. Being in the active registry file does not guarantee a valid registration: check status for valid, pending, expired, sold, or revoked states. Includes airworthiness status, any pending N-number change, cancellation history, and recently filed ownership/lien documents (when indexed). A reassigned number can have cancellations for different aircraft. Accepts "N12345", "N-12345" or "12345".',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({
@@ -39,29 +68,40 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
   output: z.object({
     recordType: z
       .enum(['active', 'deregistered', 'reserved', 'unknown'])
-      .describe('Resolved registration state: active, deregistered, reserved, or unknown.'),
+      .describe(
+        'Which FAA registry file holds this mark: active (in the active registry file, MASTER — check status because sold, revoked, expired, pending, and unregistered marks also live there), reserved (RESERVED), deregistered (DEREG), or unknown.',
+      ),
     nNumber: z.string().describe('Normalized N-number without the leading "N".'),
     nNumberDisplay: z.string().describe('N-number with the leading "N" for display.'),
     status: codedValueSchema
       .optional()
       .describe(
-        'Registration/cancellation status as code + label (active and deregistered records).',
+        'Registration/cancellation status as code + label (records in the active registry file and deregistered records).',
       ),
     airworthinessClass: codedValueSchema
       .optional()
-      .describe('Airworthiness classification as code + label (active records).'),
+      .describe(
+        'Airworthiness classification as code + label (records in the active registry file).',
+      ),
     certIssueDate: z
       .string()
       .optional()
-      .describe('Certificate issue date, YYYY-MM-DD (active records).'),
+      .describe('Certificate issue date, YYYY-MM-DD (records in the active registry file).'),
     expirationDate: z
       .string()
       .optional()
-      .describe('Registration expiration date, YYYY-MM-DD (active records).'),
+      .describe('Registration expiration date, YYYY-MM-DD (records in the active registry file).'),
     airworthinessDate: z
       .string()
       .optional()
-      .describe('Airworthiness certificate date, YYYY-MM-DD (active records).'),
+      .describe(
+        'Airworthiness certificate date, YYYY-MM-DD (records in the active registry file).',
+      ),
+    pendingNNumberChange: pendingNNumberChangeSchema
+      .optional()
+      .describe(
+        'Pending N-number change reservation referencing this mark (records in the active registry file). Report typeReservation because CE indicates an expired change.',
+      ),
     cancelDate: z
       .string()
       .optional()
@@ -108,6 +148,12 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
       .string()
       .optional()
       .describe('The N-number this reservation changes to/from (reserved records).'),
+    recentDocuments: z
+      .array(recentDocumentSchema)
+      .optional()
+      .describe(
+        'Recently filed aircraft ownership and lien documents from the FAA DOCINDEX.txt rolling ~1-month window, newest first (present across all record types when indexed; omitted when DOCINDEX.txt was not loaded for this snapshot). Not a complete title history: a filing may already have been acted on, an empty array ([]) does not mean clear title, S/A or CSC does not prove a lien remains outstanding, and REL does not name which lien it released.',
+      ),
   }),
 
   enrichment: snapshotEnrichment,
@@ -132,7 +178,9 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
       dataAsOf = snapshot.dataAsOf;
     });
     // The service returns a discriminated union; flatten to the object output.
-    enrichSnapshot(ctx, dataAsOf);
+    const statusNotice =
+      result.recordType === 'active' ? nonValidStatusNotice(result.status?.code) : undefined;
+    enrichSnapshot(ctx, dataAsOf, statusNotice);
     return { ...result };
   },
 
@@ -143,7 +191,7 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
      * carries values, so unrelated lines stay absent.
      */
     const label: Record<typeof r.recordType, string> = {
-      active: 'Active registration',
+      active: 'In the active registry file',
       deregistered: 'Deregistered (cancelled)',
       reserved: 'Reserved N-number',
       unknown:
@@ -167,6 +215,7 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
     if (r.airworthinessDate)
       push(`**Airworthiness date:** ${escapeMarkdownInline(r.airworthinessDate)}`);
     if (r.expirationDate) push(`**Expires:** ${escapeMarkdownInline(r.expirationDate)}`);
+    for (const line of formatPendingNNumberChange(r.pendingNNumberChange)) push(line);
     if (r.cancelDate) push(`**Cancelled:** ${escapeMarkdownInline(r.cancelDate)}`);
     if (r.serialNumber) push(`**Serial number:** ${escapeMarkdownInline(r.serialNumber)}`);
     if (r.manufacturerModelCode)
@@ -201,6 +250,23 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
         if (row.exportCountry)
           push(`**Export country:** ${escapeMarkdownInline(row.exportCountry)}`);
         push(renderCoded('Status recorded at cancellation', row.status));
+      }
+    }
+    if (r.recentDocuments !== undefined) {
+      lines.push('', '### Recently filed documents (DOCINDEX rolling ~1-month window)');
+      if (r.recentDocuments.length === 0) {
+        lines.push(
+          'No recently filed ownership or lien documents in the current DOCINDEX window (does not indicate clear title).',
+        );
+      } else {
+        for (const [index, doc] of r.recentDocuments.entries()) {
+          lines.push('', `#### Document ${index + 1}`);
+          push(renderCoded('Document type', doc.documentType));
+          if (doc.documentId) push(`**Document ID:** ${escapeMarkdownInline(doc.documentId)}`);
+          if (doc.receivedDate) push(`**Received:** ${escapeMarkdownInline(doc.receivedDate)}`);
+          if (doc.processingDate)
+            push(`**Processed:** ${escapeMarkdownInline(doc.processingDate)}`);
+        }
       }
     }
     return [{ type: 'text', text: lines.join('\n') }];

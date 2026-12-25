@@ -18,6 +18,7 @@ import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { lookupRegistrationTool } from '@/mcp-server/tools/definitions/lookup-registration.tool.js';
 import { searchAircraftTypesTool } from '@/mcp-server/tools/definitions/search-aircraft-types.tool.js';
 import { searchCancellationsTool } from '@/mcp-server/tools/definitions/search-cancellations.tool.js';
+import { searchEngineTypesTool } from '@/mcp-server/tools/definitions/search-engine-types.tool.js';
 import { searchRegistrationsTool } from '@/mcp-server/tools/definitions/search-registrations.tool.js';
 import { DESIGNATOR_SPELLING_BUDGET } from '@/services/registry/normalize.js';
 import {
@@ -37,7 +38,8 @@ const snapshotCalls = [
   [getRegistrationStatusTool, { nNumber: 'N99999' }],
   [getAircraftTypeTool, { code: '2072714' }],
   [searchRegistrationsTool, { state: 'WA', limit: 1 }],
-  [searchAircraftTypesTool, { query: 'cessna', limit: 500, offset: 500 }],
+  [searchAircraftTypesTool, { query: 'cessna', limit: 1500, offset: 1500 }],
+  [searchEngineTypesTool, { model: 'IO-360', limit: 25 }],
 ] as const;
 
 beforeAll(async () => {
@@ -79,6 +81,7 @@ const surfaces = (result: { structuredContent?: unknown; content: unknown }) =>
 describe.each([
   { definition: searchRegistrationsTool, filter: { state: 'WA' } },
   { definition: searchAircraftTypesTool, filter: { query: 'cessna' } },
+  { definition: searchEngineTypesTool, filter: { model: 'IO-360' } },
 ])('$definition.name limit contract', ({ definition, filter }) => {
   it('keeps the repair of a positive integer string', async () => {
     // Simulate a string sent by an MCP client before argument repair.
@@ -108,11 +111,11 @@ describe.each([
     expect(JSON.stringify(result.content)).toContain('invalid_arguments');
   });
 
-  it.each([0, 500])('discloses the applied cap on a page at offset %i', async (offset) => {
-    const result = await runToolContract(definition, { ...filter, limit: 500, offset });
+  it.each([0, 1500])('discloses the applied cap on a page at offset %i', async (offset) => {
+    const result = await runToolContract(definition, { ...filter, limit: 1500, offset });
     expect(result.isError, JSON.stringify(result.structuredContent)).not.toBe(true);
     const { notice } = z.object({ notice: z.string() }).parse(result.structuredContent);
-    expect(notice).toEqual(expect.stringContaining('Requested limit 500; applied 200.'));
+    expect(notice).toEqual(expect.stringContaining('Requested limit 1500; applied 1000.'));
     expect(result.structuredContent).not.toHaveProperty('nextOffset');
     if (offset) expect(notice).toEqual(expect.stringContaining('past the end'));
     expect(JSON.stringify(result.content)).toContain(notice);
@@ -122,9 +125,9 @@ describe.each([
 it('retains cap, total and next offsets through both searches when a clamped page fills', async () => {
   const handle = await getRegistryService().mirrorInstance.raw();
   handle.exec(`
-    WITH RECURSIVE items(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM items WHERE n<201)
+    WITH RECURSIVE items(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM items WHERE n<1001)
     INSERT INTO registration (n_number, state) SELECT printf('6%04d', n), 'CA' FROM items;
-    WITH RECURSIVE items(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM items WHERE n<201)
+    WITH RECURSIVE items(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM items WHERE n<1001)
     INSERT INTO aircraft_ref (code, mfr, model, category_code, manufacturer_redacted)
       SELECT printf('8%06d', n), 'FIXTURE', 'MODEL', '3', 0 FROM items;
   `);
@@ -133,23 +136,23 @@ it('retains cap, total and next offsets through both searches when a clamped pag
       [searchRegistrationsTool, { state: 'CA' }, 'registrations'],
       [searchAircraftTypesTool, { category: '3' }, 'aircraftTypes'],
     ] as const) {
-      const first = await runToolContract(definition, { ...filter, limit: 500 });
+      const first = await runToolContract(definition, { ...filter, limit: 1500 });
       expect(first.structuredContent).toMatchObject({
-        totalCount: 201,
-        nextOffset: 200,
-        shown: 200,
-        cap: 200,
+        totalCount: 1001,
+        nextOffset: 1000,
+        shown: 1000,
+        cap: 1000,
         truncated: true,
-        notice: expect.stringContaining('offset: 200'),
+        notice: expect.stringContaining('offset: 1000'),
       });
-      expect(JSON.stringify(first.content)).toContain('Requested limit 500; applied 200.');
-      expect(JSON.stringify(first.content)).toContain('offset: 200');
+      expect(JSON.stringify(first.content)).toContain('Requested limit 1500; applied 1000.');
+      expect(JSON.stringify(first.content)).toContain('offset: 1000');
       const page = z.record(z.string(), z.unknown()).parse(first.structuredContent);
-      expect(page[key]).toHaveLength(200);
-      const last = await runToolContract(definition, { ...filter, limit: 500, offset: 200 });
+      expect(page[key]).toHaveLength(1000);
+      const last = await runToolContract(definition, { ...filter, limit: 1500, offset: 1000 });
       const lastPage = z.record(z.string(), z.unknown()).parse(last.structuredContent);
       expect(lastPage[key]).toHaveLength(1);
-      expect(lastPage.totalCount).toBe(201);
+      expect(lastPage.totalCount).toBe(1001);
       expect(lastPage).not.toHaveProperty('nextOffset');
       expect(lastPage).not.toHaveProperty('truncated');
     }
@@ -201,7 +204,7 @@ describe('snapshot metadata', () => {
         }
         if (definition.name === 'faa_search_aircraft_types') {
           expect(notice).toEqual(expect.stringContaining('past the end'));
-          expect(notice).toEqual(expect.stringContaining('Requested limit 500; applied 200.'));
+          expect(notice).toEqual(expect.stringContaining('Requested limit 1500; applied 1000.'));
         }
       }
     } finally {
@@ -1038,11 +1041,11 @@ describe('faa_search_registrations unmatched Mode S code', () => {
     try {
       const result = await runToolContract(searchRegistrationsTool, {
         modeSCode: 'A4A638',
-        limit: 500,
+        limit: 1500,
       });
       const { notice } = z.object({ notice: z.string() }).parse(result.structuredContent);
       const parts = [
-        'Requested limit 500; applied 200.',
+        'Requested limit 1500; applied 1000.',
         'No registrations matched the supplied filters.',
         N399WM_SENTENCE,
         'The FAA registry snapshot is more than seven days old.',
@@ -1683,14 +1686,14 @@ describe('faa_search_cancellations on the wire', () => {
   it('discloses a clamped page size on both surfaces', async () => {
     const result = await runToolContract(searchCancellationsTool, {
       exportCountry: 'canada',
-      limit: 500,
+      limit: 1500,
     });
     expect(result.isError, surfaces(result)).not.toBe(true);
     const { cancellations, totalCount, notice } = page(result);
     expect(cancellations).toHaveLength(5);
     expect(totalCount).toBe(5);
-    expect(notice).toContain('Requested limit 500; applied 200.');
-    expect(JSON.stringify(result.content)).toContain('Requested limit 500; applied 200.');
+    expect(notice).toContain('Requested limit 1500; applied 1000.');
+    expect(JSON.stringify(result.content)).toContain('Requested limit 1500; applied 1000.');
   });
 
   it('walks first, second and last pages by nextOffset, then reports an offset past the end', async () => {
@@ -1870,5 +1873,107 @@ describe('aircraft model withheld by a rebuild', () => {
     const types = await runToolContract(searchAircraftTypesTool, { query: 'doe' });
     expect(types.structuredContent).toMatchObject({ totalCount: 2 });
     expect(JSON.stringify(types.content)).toContain('DOE ONE');
+  });
+});
+
+toolContractSuite(searchEngineTypesTool, {
+  success: [
+    {
+      name: 'returns engine-type matches with active registration counts and enrichment',
+      input: { model: 'IO-360', limit: 25, offset: 0 },
+    },
+  ],
+  errors: [
+    {
+      name: 'returns invalid_model on punctuation-only model input',
+      input: { model: '---', limit: 25, offset: 0 },
+      code: JsonRpcErrorCode.ValidationError,
+      reason: 'invalid_model',
+    },
+  ],
+});
+
+describe('groupBy wire contracts on registrations and cancellations (#66)', () => {
+  it('groups registrations by state and manufacturerModelCode on both surfaces', async () => {
+    const res = await runToolContract(searchRegistrationsTool, {
+      status: 'V',
+      groupBy: ['manufacturerModelCode', 'state'],
+    });
+    expect(res.isError, surfaces(res)).not.toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      registrations: [],
+      groupBy: ['manufacturerModelCode', 'state'],
+      totalCount: 4,
+      groupCount: 3,
+      groups: [
+        {
+          manufacturerModelCode: '2072714',
+          make: 'CESSNA',
+          model: '172S',
+          state: 'WA',
+          count: 2,
+        },
+        {
+          manufacturerModelCode: '1234567',
+          make: 'SPARSE AERO',
+          model: 'MODEL X',
+          count: 1,
+        },
+        {
+          manufacturerModelCode: '5130003',
+          count: 1,
+        },
+      ],
+    });
+    const text = res.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+    expect(text).toContain('Grouped by manufacturerModelCode, state');
+    expect(text).toContain('2072714 (CESSNA 172S)');
+    expect(text).toContain('State: (blank)');
+  });
+
+  it('groups cancellations by exportCountry and cancelYear on both surfaces without PII', async () => {
+    const res = await runToolContract(searchCancellationsTool, {
+      exportCountry: 'CANADA',
+      groupBy: ['exportCountry', 'cancelYear'],
+    });
+    expect(res.isError, surfaces(res)).not.toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      cancellations: [],
+      groupBy: ['exportCountry', 'cancelYear'],
+      totalCount: 5,
+      groupCount: 3,
+      groups: [
+        { exportCountry: 'CANADA', cancelYear: 2020, count: 3 },
+        { exportCountry: 'CANADA', cancelYear: 2019, count: 1 },
+        { exportCountry: 'CANADA', count: 1 },
+      ],
+    });
+    const text = res.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+    expect(text).toContain('Grouped by exportCountry, cancelYear');
+    expect(text).toContain('Cancel year: (blank)');
+    expect(surfaces(res)).not.toContain('DEREG OWNER');
+  });
+
+  it('returns invalid_group_by with declared recovery hint on duplicate dimensions', async () => {
+    const regRes = await runToolContract(searchRegistrationsTool, {
+      state: 'WA',
+      groupBy: ['state', 'state'],
+    });
+    const cancelRes = await runToolContract(searchCancellationsTool, {
+      exportCountry: 'CANADA',
+      groupBy: ['cancelYear', 'cancelYear'],
+    });
+    for (const res of [regRes, cancelRes]) {
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'invalid_group_by',
+            recovery: { hint: expect.stringContaining('distinct dimensions') },
+          },
+        },
+      });
+    }
   });
 });

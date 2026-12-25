@@ -1,17 +1,24 @@
 /** @fileoverview Query behavior over a synthetic registry mirror. */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { openSqliteHandle, type SqliteHandle, type SqlValue } from '@cyanheads/mcp-ts-core/mirror';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { openSqliteHandle, type SqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { searchCancellationsTool } from '@/mcp-server/tools/definitions/search-cancellations.tool.js';
+import { searchRegistrationsTool } from '@/mcp-server/tools/definitions/search-registrations.tool.js';
 import { CLASSIFICATION_RULE } from '@/services/registry/builder-classification.js';
+import { STATUS_CODE } from '@/services/registry/decode.js';
 import {
   DESIGNATOR_SPELLING_BUDGET,
   type FtsTermMatch,
   toFtsMatch,
 } from '@/services/registry/normalize.js';
 import { visibleManufacturer, visibleModel } from '@/services/registry/registry-search.js';
-import { RegistryService } from '@/services/registry/registry-service.js';
+import {
+  initRegistryService,
+  RegistryService,
+  resetRegistryService,
+} from '@/services/registry/registry-service.js';
 import { REGISTRY_GENERATION_TABLE } from '@/services/registry/schema.js';
 import type { RegistrationSearchFilters } from '@/services/registry/types.js';
 import {
@@ -19,6 +26,7 @@ import {
   markClassificationCurrent,
   tempDbPath,
 } from '../fixtures/build-fixture-db.js';
+import { capturePreparedQueries } from '../helpers/sqlite-plan.js';
 
 const ctx = createMockContext();
 const page = { limit: 25, offset: 0 };
@@ -597,25 +605,9 @@ describe('registration engine, airworthiness and year filters', () => {
 
   it('serves each filter alone from its own index in the statements the search issues', async () => {
     const handle = await service.mirrorInstance.raw();
-    const prepare = handle.prepare.bind(handle);
-    const issued: { sql: string; params: SqlValue[] }[] = [];
-    vi.spyOn(handle, 'prepare').mockImplementation(((sql: string) => {
-      const statement = prepare(sql);
-      const capture = (params: SqlValue[]) => {
-        if (sql.includes('FROM registration AS r')) issued.push({ sql, params });
-      };
-      return {
-        all: (...params: SqlValue[]) => {
-          capture(params);
-          return statement.all(...params);
-        },
-        get: (...params: SqlValue[]) => {
-          capture(params);
-          return statement.get(...params);
-        },
-        run: (...params: SqlValue[]) => statement.run(...params),
-      };
-    }) as typeof handle.prepare);
+    const { issued, plan } = capturePreparedQueries(handle, (sql) =>
+      sql.includes('FROM registration AS r'),
+    );
     for (const [filters, index] of [
       [{ engineManufacturerModelCode: '41514' }, 'registration_eng_mfr_mdl_code_idx'],
       [{ airworthinessClass: '4' }, 'registration_airworthiness_class_code_idx'],
@@ -626,12 +618,8 @@ describe('registration engine, airworthiness and year filters', () => {
       await search(filters);
       // One count and one page statement per call.
       expect(issued.map(({ sql }) => sql.startsWith('SELECT count(*)'))).toEqual([true, false]);
-      for (const { sql, params } of issued) {
-        const plan = prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
-          .all(...params)
-          .map(({ detail }) => detail)
-          .join('\n');
-        expect(plan, sql).toContain(index);
+      for (const stmt of issued) {
+        expect(plan(stmt), stmt.sql).toContain(index);
       }
     }
   });
@@ -644,7 +632,9 @@ const whole = (input: string) => toFtsMatch(input, OWNER, 'whole');
 
 describe('toFtsMatch terms', () => {
   it('keeps the expression for terms with no boundary or more than four, and for owner names', () => {
-    expect(designator('cessna 172')).toBe('{make model} : ("cessna"* AND "172"*)');
+    expect(designator('cessna 172')).toBe(
+      '{make model} : (("cessna"* AND "172"*) OR ("cessna172"*))',
+    );
     expect(designator(' "skyhawk" ')).toBe('{make model} : ("skyhawk"*)');
     expect(designator('A1B2C3')).toBe('{make model} : ("A1B2C3"*)');
     expect(designator('DC-3A-S1C3G')).toBe('{make model} : ("DC-3A-S1C3G"*)');
@@ -660,7 +650,7 @@ describe('toFtsMatch terms', () => {
     );
     expect(designator('-PA28-')).toBe('{make model} : (("-PA28-"* OR "PA 28"*))');
     expect(designator('piper PA-28-181')).toBe(
-      '{make model} : ("piper"* AND ("PA-28-181"* OR "PA28181"* OR "PA28 181"* OR "PA 28181"*))',
+      '{make model} : (("piper"* AND ("PA-28-181"* OR "PA28181"* OR "PA28 181"* OR "PA 28181"*)) OR ("piperPA-28-181"*))',
     );
     const fourBoundaries = designator('PA-32R-301T')?.match(/"[^"]*"\*/g);
     expect(fourBoundaries).toHaveLength(16);
@@ -673,7 +663,9 @@ describe('toFtsMatch terms', () => {
   });
 
   it('drops terms with no letter or digit in both modes', () => {
-    expect(designator('cessna - 172')).toBe('{make model} : ("cessna"* AND "172"*)');
+    expect(designator('cessna - 172')).toBe(
+      '{make model} : (("cessna"* AND "172"*) OR ("cessna172"*))',
+    );
     for (const input of ['-', '- – / ..', '" - "']) {
       expect(designator(input), input).toBeUndefined();
       expect(whole(input), input).toBeUndefined();
@@ -682,9 +674,11 @@ describe('toFtsMatch terms', () => {
   });
 
   it('matches a repeated term once, a designator in any of its spellings', () => {
-    expect(designator('cessna CESSNA Cessna')).toBe('{make model} : ("cessna"*)');
+    expect(designator('cessna CESSNA Cessna')).toBe(
+      '{make model} : (("cessna"*) OR ("cessnaCESSNA"*))',
+    );
     expect(designator('UH-1H uh1h UH_1-H')).toBe(
-      '{make model} : (("UH-1H"* OR "UH1H"* OR "UH1 H"* OR "UH 1 H"*))',
+      '{make model} : ((("UH-1H"* OR "UH1H"* OR "UH1 H"* OR "UH 1 H"*)) OR ("UH-1Huh1h"*) OR ("uh1hUH_1-H"*))',
     );
     expect(whole('SMITH smith')).toBe('{owner_name other_names} : ("SMITH")');
   });
@@ -704,8 +698,9 @@ describe('toFtsMatch terms', () => {
     const tail = designator([...filler, 'PA-32R-301T', 'y1'].join(' '))?.split(' AND ');
     expect(tail?.at(-2)).toBe('"PA-32R-301T"*');
     expect(tail?.at(-1)).toBe('("y1"* OR "y 1"*))');
+    // x1 uses 1 of budget (2 phrases), PA-32R-301T uses 15 (16 phrases), leaving 4 budget for the adjacent join x1PA-32R-301T (1 phrase).
     const repeated = designator(`${'x1 '.repeat(50)}PA-32R-301T`);
-    expect(repeated?.match(/"[^"]*"\*/g)).toHaveLength(2 + 16);
+    expect(repeated?.match(/"[^"]*"\*/g)).toHaveLength(2 + 16 + 1);
   });
 
   it('keeps rejecting a null character', () => {
@@ -743,9 +738,11 @@ describe('toFtsMatch terms', () => {
         return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
       };
       const phrase = '"[^"]*[\\p{L}\\p{N}\\p{Co}][^"]*"';
+      const termExpr = `(?:${phrase}\\*|\\(${phrase}\\*(?: OR ${phrase}\\*)+\\))`;
+      const branchExpr = `\\(${termExpr}(?: AND ${termExpr})*\\)`;
       const shape = {
         designator: new RegExp(
-          `^\\{make model\\} : \\((?:${phrase}\\*|\\(${phrase}\\*(?: OR ${phrase}\\*)+\\))(?: AND (?:${phrase}\\*|\\(${phrase}\\*(?: OR ${phrase}\\*)+\\)))*\\)$`,
+          `^\\{make model\\} : (?:${branchExpr}|\\(${branchExpr}(?: OR ${branchExpr})+\\))$`,
           'u',
         ),
         whole: new RegExp(
@@ -753,6 +750,9 @@ describe('toFtsMatch terms', () => {
           'u',
         ),
       };
+      const tokenChar = /[\p{L}\p{N}\p{Co}]/u;
+      const trimLeftNonToken = (s: string) => s.replace(/^[^\p{L}\p{N}\p{Co}]+/u, '');
+      const trimRightNonToken = (s: string) => s.replace(/[^\p{L}\p{N}\p{Co}]+$/u, '');
       // A generated spelling can hold the word AND, so terms are found by their quoted phrases.
       const quotedTerms = /\("[^"]*"\*(?: OR "[^"]*"\*)+\)|"[^"]*"\*?/g;
       let built = 0;
@@ -761,20 +761,27 @@ describe('toFtsMatch terms', () => {
           { length: Math.floor(next() * 12) },
           () => pieces[Math.floor(next() * pieces.length)],
         ).join('');
-        const typed = new Set(
-          input
-            .trim()
-            .split(/\s+/)
-            .map((term) => term.replace(/"/g, '')),
-        );
+        const rawTokens = input
+          .trim()
+          .split(/\s+/)
+          .map((term) => term.replace(/"/g, ''));
+        const typed = new Set(rawTokens);
+        const usable = rawTokens.filter((term) => tokenChar.test(term));
+        const allowedDesignator = new Set(typed);
+        for (let j = 0; j < usable.length - 1; j++) {
+          allowedDesignator.add(
+            trimRightNonToken(usable[j] as string) + trimLeftNonToken(usable[j + 1] as string),
+          );
+        }
         for (const mode of ['designator', 'whole'] as const satisfies FtsTermMatch[]) {
           const expression = toFtsMatch(input, mode === 'whole' ? OWNER : MAKE_MODEL, mode);
           if (!expression) continue;
           built++;
           expect(expression, JSON.stringify(input)).toMatch(shape[mode]);
+          const allowed = mode === 'designator' ? allowedDesignator : typed;
           for (const term of expression.match(quotedTerms) ?? []) {
             const first = /"([^"]*)"/.exec(term)?.[1];
-            expect(typed.has(first ?? ''), `${JSON.stringify(input)} → ${term}`).toBe(true);
+            expect(allowed.has(first ?? ''), `${JSON.stringify(input)} → ${term}`).toBe(true);
           }
           expect(() => count.get(expression), JSON.stringify(input)).not.toThrow();
           expect(() => count.get(`model : (${expression})`), JSON.stringify(input)).not.toThrow();
@@ -1723,30 +1730,9 @@ describe('cancellation search', () => {
 
   it('serves each filter and the result order from its index in the statements the search issues', async () => {
     const handle = await service.mirrorInstance.raw();
-    const prepare = handle.prepare.bind(handle);
-    const issued: { sql: string; params: SqlValue[] }[] = [];
-    vi.spyOn(handle, 'prepare').mockImplementation(((sql: string) => {
-      const statement = prepare(sql);
-      const capture = (params: SqlValue[]) => {
-        if (sql.includes('FROM dereg AS d')) issued.push({ sql, params });
-      };
-      return {
-        all: (...params: SqlValue[]) => {
-          capture(params);
-          return statement.all(...params);
-        },
-        get: (...params: SqlValue[]) => {
-          capture(params);
-          return statement.get(...params);
-        },
-        run: (...params: SqlValue[]) => statement.run(...params),
-      };
-    }) as typeof handle.prepare);
-    const plan = ({ sql, params }: { sql: string; params: SqlValue[] }) =>
-      prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
-        .all(...params)
-        .map(({ detail }) => detail)
-        .join('\n');
+    const { issued, plan } = capturePreparedQueries(handle, (sql) =>
+      sql.includes('FROM dereg AS d'),
+    );
     for (const [filters, index, ordered] of [
       [{ serialNumber: '172s9001' }, 'idx_dereg_serial_nocase', false],
       [{ manufacturerModelCode: '2072716' }, 'idx_dereg_mfr_mdl_code', true],
@@ -1787,5 +1773,521 @@ describe('cancellation search', () => {
       expect(plan(rowsRead)).toContain('INTEGER PRIMARY KEY');
       for (const statement of issued) expect(plan(statement)).not.toMatch(/SCAN d\b/);
     }
+  });
+});
+
+describe('cancellation exportCountry 18-char slice and miss suggestions (#61)', () => {
+  let path: string;
+  let service: RegistryService;
+
+  beforeEach(async () => {
+    path = tempDbPath();
+    await buildFixtureDb(path);
+    service = openService(path, true);
+    const handle = await service.mirrorInstance.raw();
+    handle.exec(`
+      INSERT INTO dereg (n_number, serial_number, mfr_mdl_code, status_code, cancel_date, export_country) VALUES
+        ('701EX', 'UAE-1', '2072714', 'V', '2023-01-01', 'UNITED ARAB EMIRAT'),
+        ('702EX', 'TCI-1', '2072714', 'V', '2023-01-02', 'TURKS & CAICOS ISL'),
+        ('703EX', 'ANT-1', '2072714', 'V', '2023-01-03', 'NETHERLANDS ANTILL'),
+        ('704EX', 'TT-1', '2072714', 'V', '2023-01-04', 'TRINIDAD & TOBAGO'),
+        ('705EX', 'KP-1', '2072714', 'V', '2023-01-05', 'KOREA NORTH'),
+        ('706EX', 'ZA-1', '2072714', 'V', '2023-01-06', 'SOUTH AFRICA'),
+        ('707EX', 'IE-1', '2072714', 'V', '2023-01-07', 'IRELAND'),
+        ('708EX', 'IM-1', '2072714', 'V', '2023-01-08', 'ISLE OF MAN'),
+        ('709EX', 'CD-1', '2072714', 'V', '2023-01-09', 'CONGO DEM REP(NZ)'),
+        ('710EX', 'CG-1', '2072714', 'V', '2023-01-10', 'CONGO REPUBLIC OF'),
+        ('711EX', 'CF-1', '2072714', 'V', '2023-01-11', 'CENTRL AFRICAN REP'),
+        ('712EX', 'KN-1', '2072714', 'V', '2023-01-12', 'ST KITTS & NEVIS'),
+        ('713EX', 'CI-1', '2072714', 'V', '2023-01-13', 'COTE D''IVOIRE'),
+        ('714EX', 'GB-1', '2072714', 'V', '2023-01-14', 'UNITED KINGDOM'),
+        ('715EX', 'US-1', '2072714', 'V', '2023-01-15', 'UNITED STATES'),
+        ('716EX', 'VG-1', '2072714', 'V', '2023-01-16', 'BRITISH VIRGIN IS'),
+        ('717EX', 'VI-1', '2072714', 'V', '2023-01-17', 'VIRGIN ISLANDS USA'),
+        ('718EX', 'KY-1', '2072714', 'V', '2023-01-18', 'CAYMAN ISLANDS'),
+        ('719EX', 'DO-1', '2072714', 'V', '2023-01-19', 'DOMINICAN REPUBLIC'),
+        ('720EX', 'CZ-1', '2072714', 'V', '2023-01-20', 'CZECH REPUBLIC'),
+        ('721EX', 'SK-1', '2072714', 'V', '2023-01-21', 'SLOVAK REPUBLIC'),
+        ('722EX', 'A1-1', '2072714', 'V', '2023-01-22', 'ALPHA BETA GAMMA'),
+        ('723EX', 'A2-1', '2072714', 'V', '2023-01-23', 'ALPHA DELTA'),
+        ('724EX', 'A3-1', '2072714', 'V', '2023-01-24', 'ALPHA EPSILON'),
+        ('725EX', 'A4-1', '2072714', 'V', '2023-01-25', 'ALPHA ZETA'),
+        ('726EX', 'A5-1', '2072714', 'V', '2023-01-26', 'ALPHA ETA'),
+        ('727EX', 'A6-1', '2072714', 'V', '2023-01-27', 'ALPHA THETA');
+    `);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    resetRegistryService();
+    await service.mirrorInstance.close();
+  });
+
+  it('slices inputs longer than 18 characters (trimming trailing space at cut) while preserving shorter prefixes', async () => {
+    for (const [exportCountry, expectedNNumber] of [
+      ['United Arab Emirates', '701EX'],
+      ['Turks & Caicos Islands', '702EX'],
+      ['Netherlands Antilles', '703EX'],
+      // 18th char is space: "Trinidad & Tobago " trims to "Trinidad & Tobago".
+      ['Trinidad & Tobago Republic', '704EX'],
+      // Typographic space + >18 chars.
+      ['United\u00A0Arab\u202FEmirates', '701EX'],
+      // Shorter prefixes unchanged.
+      ['china', '613DR'],
+      ['korea', '705EX'],
+    ] as const) {
+      const res = await service.searchCancellations({ exportCountry, ...page }, ctx);
+      expect(res.totalCount, exportCountry).toBeGreaterThan(0);
+      expect(
+        res.items.map((r) => r.nNumber),
+        exportCountry,
+      ).toContain(expectedNNumber);
+      expect(res).not.toHaveProperty('exportCountryMiss');
+    }
+  });
+
+  it('suggests stored spellings sharing distinctive words (capped at 5, overlap DESC then alpha) or falls back on zero overlap', async () => {
+    for (const [exportCountry, expected] of [
+      ['South Korea', ['KOREA NORTH', 'KOREA REP OF (S)']],
+      ['Republic of Ireland', ['IRELAND']],
+      ['Democratic Republic of the Congo', ['CONGO DEM REP(NZ)', 'CONGO REPUBLIC OF']],
+      ['Central African Republic', ['CENTRL AFRICAN REP']],
+      ['Saint Kitts', ['ST KITTS & NEVIS']],
+      ['Ivory Coast', []],
+      ['UAE', []],
+    ] as const) {
+      const res = await service.searchCancellations({ exportCountry, ...page }, ctx);
+      expect(res.totalCount, exportCountry).toBe(0);
+      expect(res.exportCountryMiss, exportCountry).toEqual({
+        input: exportCountry,
+        suggestions: [...expected],
+      });
+    }
+
+    // Ranking: overlap count DESC, then alphabetically, capped at 5.
+    const ranked = await service.searchCancellations(
+      { exportCountry: 'Zzz Alpha Beta Gamma', ...page },
+      ctx,
+    );
+    expect(ranked.exportCountryMiss?.suggestions).toEqual([
+      'ALPHA BETA GAMMA',
+      'ALPHA DELTA',
+      'ALPHA EPSILON',
+      'ALPHA ETA',
+      'ALPHA THETA',
+    ]);
+  });
+
+  it('keeps the standard filter-broadening notice when the exportCountry prefix exists but another filter empties the page', async () => {
+    const res = await service.searchCancellations(
+      { exportCountry: 'United Arab Emirates', serialNumber: 'NO-SUCH-SN', ...page },
+      ctx,
+    );
+    expect(res.totalCount).toBe(0);
+    expect(res).not.toHaveProperty('exportCountryMiss');
+  });
+
+  it('uses idx_dereg_export_country for the prefix-existence check on empty results', async () => {
+    const handle = await service.mirrorInstance.raw();
+    const { issued, plan } = capturePreparedQueries(handle, (sql) =>
+      sql.includes('SELECT 1 FROM dereg'),
+    );
+
+    await service.searchCancellations({ exportCountry: 'South Korea', ...page }, ctx);
+    expect(issued).toHaveLength(1);
+    const check = issued[0];
+    if (!check) throw new Error('expected prefix check statement');
+    expect(plan(check)).toContain('idx_dereg_export_country');
+  });
+
+  it('surfaces miss suggestions and abbreviation fallback through faa_search_cancellations tool notice and documents 18-char width', async () => {
+    initRegistryService({
+      mirrorPath: path,
+      databaseUrl: 'https://example.invalid/unused.zip',
+      redactOwnerPii: true,
+    });
+    expect(searchCancellationsTool.input.shape.exportCountry.description).toMatch(/18/);
+
+    const run = async (input: { exportCountry: string; serialNumber?: string }) => {
+      const toolCtx = createMockContext({ errors: searchCancellationsTool.errors });
+      const out = await searchCancellationsTool.handler(
+        { ...input, limit: 25, offset: 0 },
+        toolCtx,
+      );
+      const text = searchCancellationsTool.format?.(out)[0];
+      return {
+        out,
+        notice: String(getEnrichment(toolCtx)?.notice ?? ''),
+        text: text?.type === 'text' ? text.text : '',
+      };
+    };
+
+    const sk = await run({ exportCountry: 'South Korea' });
+    expect(sk.out.cancellations).toEqual([]);
+    expect(sk.text).toBe('No matching cancellations.');
+    expect(sk.notice).toContain('No stored export country starts with "South Korea".');
+    expect(sk.notice).toContain(
+      'Stored FAA spellings sharing a word: KOREA NORTH, KOREA REP OF (S)',
+    );
+    expect(sk.notice).not.toContain('SOUTH AFRICA');
+
+    const uae = await run({ exportCountry: 'UAE' });
+    expect(uae.notice).toContain('No stored export country starts with "UAE".');
+    expect(uae.notice).toMatch(/abbreviat/i);
+
+    const otherFilter = await run({
+      exportCountry: 'United Arab Emirates',
+      serialNumber: 'NO-SUCH-SN',
+    });
+    expect(otherFilter.notice).toContain('No cancellation rows matched the supplied filters.');
+    expect(otherFilter.notice).not.toContain('No stored export country starts with');
+  });
+});
+
+describe('registration status filter (#63)', () => {
+  let path: string;
+  let service: RegistryService;
+
+  beforeEach(async () => {
+    path = tempDbPath();
+    await buildFixtureDb(path);
+    service = openService(path, true);
+    const handle = await service.mirrorInstance.raw();
+    handle.exec(`
+      UPDATE registration SET status_code = '7', state = 'TX', aircraft_type_code = '4', year_mfr = 2012
+        WHERE n_number = '5RP';
+      UPDATE registration SET status_code = '25', state = 'TX', aircraft_type_code = '6'
+        WHERE n_number = '105HH';
+    `);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    resetRegistryService();
+    await service.mirrorInstance.close();
+  });
+
+  const search = (
+    filters: Omit<RegistrationSearchFilters, 'limit' | 'offset'>,
+    limit = 25,
+    offset = 0,
+  ) => service.searchRegistrations({ ...filters, limit, offset }, ctx);
+
+  it('filters by exact status code (trimmed, case-insensitive) and accepts all 41 STATUS_CODE keys', async () => {
+    expect((await search({ status: ' 7 ' })).items.map((r) => r.nNumber)).toEqual(['5RP']);
+    expect((await search({ status: '25' })).items.map((r) => r.nNumber)).toEqual(['105HH']);
+    expect((await search({ status: ' v ' })).items.map((r) => r.nNumber)).toEqual([
+      '12345',
+      '99SP',
+    ]);
+    // Blank status is unset alongside another filter.
+    expect((await search({ status: '  ', state: 'TX' })).items.map((r) => r.nNumber)).toEqual([
+      '5RP',
+      '105HH',
+    ]);
+    // Every one of the 41 STATUS_CODE keys is accepted (zero-row codes return empty page).
+    expect(Object.keys(STATUS_CODE)).toHaveLength(41);
+    for (const code of Object.keys(STATUS_CODE)) {
+      const res = await search({ status: code.toLowerCase() });
+      expect(res.totalCount, code).toBeGreaterThanOrEqual(0);
+    }
+    expect(await search({ status: 'Z' })).toMatchObject({ totalCount: 0, items: [] });
+  });
+
+  it.each(['valid', '99', '0', '30', 'VV', 'Sale reported'])(
+    'rejects unknown status %j with ValidationError reason invalid_status',
+    async (status) => {
+      await expect(search({ status, state: 'WA' })).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_status' },
+      });
+    },
+  );
+
+  it('uses registration_status_code_idx selectively and suppresses it with unary + when appropriate', async () => {
+    const handle = await service.mirrorInstance.raw();
+    const { issued, plan: planOf } = capturePreparedQueries(handle, (sql) =>
+      sql.includes('FROM registration AS r'),
+    );
+
+    for (const [filters, expectedIndex, expectUnaryPlus] of [
+      [{ status: '7' }, 'registration_status_code_idx', false],
+      [{ status: 'V' }, 'registration_status_code_idx', false],
+      [{ status: '7', aircraftType: '4' }, 'registration_status_code_idx', false],
+      [{ status: '7', yearManufacturedMin: 2000 }, 'registration_status_code_idx', false],
+      [{ status: '7', state: 'TX' }, 'registration_status_code_idx', false],
+      [{ status: 'V', manufacturerModelCode: '2072714' }, 'registration_mfr_mdl_code_idx', true],
+      [{ status: 'V', state: 'WA' }, 'registration_state_idx', true],
+      [{ status: 'V', serialNumber: '172S0001' }, 'idx_registration_serial_nocase', true],
+      [{ status: 'V', makeModel: 'cessna' }, 'registration_fts', true],
+      [{ status: '7', manufacturerModelCode: '2072714' }, 'registration_mfr_mdl_code_idx', true],
+      [{ status: '7', serialNumber: 'SN-5RP' }, 'idx_registration_serial_nocase', true],
+    ] as const) {
+      issued.length = 0;
+      await search(filters);
+      expect(issued.length, JSON.stringify(filters)).toBeGreaterThanOrEqual(1);
+      for (const stmt of issued) {
+        if (expectUnaryPlus)
+          expect(stmt.sql, JSON.stringify(filters)).toContain('+r.status_code = ?');
+        else expect(stmt.sql, JSON.stringify(filters)).not.toContain('+r.status_code = ?');
+        expect(planOf(stmt), `${JSON.stringify(filters)}\n${stmt.sql}`).toContain(expectedIndex);
+      }
+    }
+  });
+
+  it('wires status through faa_search_registrations tool, recoveries, and #58 active-file wording', async () => {
+    initRegistryService({
+      mirrorPath: path,
+      databaseUrl: 'https://example.invalid/unused.zip',
+      redactOwnerPii: true,
+    });
+    const toolCtx = createMockContext({ errors: searchRegistrationsTool.errors });
+    const out = await searchRegistrationsTool.handler(
+      { status: ' 7 ', limit: 25, offset: 0 },
+      toolCtx,
+    );
+    expect(out.registrations.map((r) => r.nNumber)).toEqual(['5RP']);
+    const block = searchRegistrationsTool.format?.(out)[0];
+    expect(block?.type === 'text' ? block.text : '').toContain('Status: Sale reported (7)');
+
+    await expect(
+      searchRegistrationsTool.handler({ status: '   ', limit: 25, offset: 0 }, toolCtx),
+    ).rejects.toMatchObject({ data: { reason: 'no_filters' } });
+
+    await expect(
+      searchRegistrationsTool.handler({ status: 'valid', limit: 25, offset: 0 }, toolCtx),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_status' } });
+
+    const invalidStatusContract = searchRegistrationsTool.errors?.find(
+      (e) => e.reason === 'invalid_status',
+    );
+    expect(invalidStatusContract?.thrownBy).toBe('service');
+    expect(invalidStatusContract?.recovery).toMatch(/1–29/);
+    expect(invalidStatusContract?.recovery).toMatch(/25/);
+
+    const noFiltersContract = searchRegistrationsTool.errors?.find(
+      (e) => e.reason === 'no_filters',
+    );
+    const ownerDisabledContract = searchRegistrationsTool.errors?.find(
+      (e) => e.reason === 'owner_search_disabled',
+    );
+    expect(noFiltersContract?.recovery).toContain('status');
+    expect(ownerDisabledContract?.recovery).toContain('status');
+    expect(searchRegistrationsTool.description).toMatch(/active.*registry file/i);
+    expect(searchRegistrationsTool.description).toMatch(/pending|sold|revoked/i);
+  });
+});
+
+describe('registration kitManufacturer filter, kit fields, and shared redaction (#65)', () => {
+  let path: string;
+  let service: RegistryService;
+  let handle: SqliteHandle;
+
+  beforeEach(async () => {
+    path = tempDbPath();
+    await buildFixtureDb(path);
+    service = openService(path, true);
+    handle = await service.mirrorInstance.raw();
+    markClassificationCurrent(handle);
+    handle.exec(`
+      INSERT INTO aircraft_ref
+        (code, mfr, model, aircraft_type_code, builder_cert_code, manufacturer_redacted, model_redacted) VALUES
+        ('0650001', 'PRIVATE BUILDER ONE', 'RV-7', '4', '1', 1, 0),
+        ('0650002', 'PRIVATE BUILDER TWO', 'RV-7A', '4', '1', 1, 0),
+        ('0650003', 'PRIVATE BUILDER THREE', 'CH 750', '4', '1', 1, 0),
+        ('0650004', 'HIDDEN SELF KIT', 'DOE MODEL', '4', '1', 1, 1),
+        ('0650005', 'STALE BUILDER', 'STALE MODEL', '4', '1', 0, 0),
+        ('0650006', 'O''CONNOR BUILDER', 'OC-1', '4', '1', 1, 0),
+        ('0650007', 'PAUL BUILDER', 'UL-1', '4', '1', 1, 0),
+        ('0650008', 'LONG KIT BUILDER', 'LK-1', '4', '1', 1, 0);
+      INSERT INTO registration
+        (n_number, mfr_mdl_code, make, model, state, status_code, kit_mfr, kit_model) VALUES
+        ('65A', '0650001', 'PRIVATE BUILDER ONE', 'RV-7', 'WA', 'V', 'VANS AIRCRAFT INC', 'RV-7'),
+        ('65B', '0650002', 'PRIVATE BUILDER TWO', 'RV-7A', 'OR', '7', 'VANS ACFT INC', 'RV-7A'),
+        ('65C', '0650003', 'PRIVATE BUILDER THREE', 'CH 750', 'WA', 'V', 'ZENITH AIRCRAFT CO', 'CH 750'),
+        ('65D', '0650003', 'PRIVATE BUILDER THREE', 'CH 750', 'WA', 'V', 'ZENITH ACFT CO', 'CH 750'),
+        ('65E', '0650003', 'PRIVATE BUILDER THREE', 'CH 750', 'WA', 'V', 'ZENITH AIRCRAFT', 'CH 750'),
+        ('65F', '0650003', 'PRIVATE BUILDER THREE', 'CH 750', 'WA', 'V', 'ZENITH AIRCRAFT COMPANY', 'CH 750'),
+        ('65G', '0650004', 'HIDDEN SELF KIT', 'DOE MODEL', 'WA', 'V', 'hidden self kit', 'doe model'),
+        ('65H', '0650004', 'HIDDEN SELF KIT', 'DOE MODEL', 'WA', 'V', 'PUBLIC KIT BRAND', 'OTHER KIT MODEL'),
+        ('65N', '0650005', 'STALE BUILDER', 'STALE MODEL', 'WA', 'V', 'stale builder', 'stale model'),
+        ('65J', '0650006', 'O''CONNOR BUILDER', 'OC-1', 'WA', 'V', 'O''CONNOR BUILDER', 'OC-1'),
+        ('65K', '0650007', 'PAUL BUILDER', 'UL-1', 'TX', 'V', 'OCONNOR KIT CO', 'OC-1'),
+        ('65L', '0650007', 'PAUL BUILDER', 'UL-1', 'TX', 'V', 'PAUL''S AIRCRAFT & ULTRALIGHT', 'UL-1'),
+        ('65M', '0650008', 'LONG KIT BUILDER', 'LK-1', 'WA', 'V', 'QUAD CITY ULTRALIGHT ACFT CORP', 'CHALLENGER');
+    `);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    resetRegistryService();
+    await service.mirrorInstance.close();
+  });
+
+  const search = (
+    filters: Omit<RegistrationSearchFilters, 'limit' | 'offset'>,
+    on = service,
+    limit = 25,
+    offset = 0,
+  ) => on.searchRegistrations({ ...filters, limit, offset }, ctx);
+
+  it('matches kitManufacturer prefixes, slices >30-char input, and handles apostrophe fallback safely', async () => {
+    const vans = await search({ kitManufacturer: 'vans' });
+    expect(vans.totalCount).toBe(2);
+    expect(vans.items.map((r) => [r.nNumber, r.kitManufacturer, r.kitModel])).toEqual([
+      ['65A', 'VANS AIRCRAFT INC', 'RV-7'],
+      ['65B', 'VANS ACFT INC', 'RV-7A'],
+    ]);
+
+    const zenith = await search({ kitManufacturer: 'zenith' });
+    expect(zenith.items.map((r) => r.nNumber)).toEqual(['65C', '65D', '65E', '65F']);
+
+    // >30-char input slices to 30 chars (FAA KIT MFR width).
+    const longKit = await search({
+      kitManufacturer: 'Quad City Ultralight Acft Corp Extra Suffix',
+    });
+    expect(longKit.items.map((r) => r.nNumber)).toEqual(['65M']);
+
+    // Van's and Van’s fall back to Vans.
+    expect((await search({ kitManufacturer: "Van's" })).items.map((r) => r.nNumber)).toEqual([
+      '65A',
+      '65B',
+    ]);
+    expect((await search({ kitManufacturer: 'Van\u2019s' })).items.map((r) => r.nNumber)).toEqual([
+      '65A',
+      '65B',
+    ]);
+
+    // Paul's matches PAUL'S AIRCRAFT & ULTRALIGHT and does NOT fall back when another filter empties the page.
+    expect((await search({ kitManufacturer: "Paul's" })).items.map((r) => r.nNumber)).toEqual([
+      '65L',
+    ]);
+    handle.exec(`
+      INSERT INTO registration (n_number, mfr_mdl_code, make, model, state, status_code, kit_mfr)
+      VALUES ('65P', '0650007', 'PAUL BUILDER', 'UL-1', 'AK', 'V', 'PAULS KIT CO');
+    `);
+    expect((await search({ kitManufacturer: "Paul's", state: 'AK' })).totalCount).toBe(0);
+
+    // Apostrophe-only input returns 0 rows (never all kit rows).
+    expect((await search({ kitManufacturer: "'" })).totalCount).toBe(0);
+    expect((await search({ kitManufacturer: "'''" })).totalCount).toBe(0);
+
+    // Combined filters: kitManufacturer + makeModel + status.
+    const combined = await search({ kitManufacturer: "Van's", makeModel: 'RV-7', status: '7' });
+    expect(combined.totalCount).toBe(1);
+    expect(combined.items.map((r) => r.nNumber)).toEqual(['65B']);
+  });
+
+  it('enforces the shared kit redaction invariant under classified-withheld and stale/missing classification', async () => {
+    // 65G: kit_mfr repeats withheld make, kit_model repeats withheld model -> hidden everywhere.
+    expect((await search({ kitManufacturer: 'hidden self' })).totalCount).toBe(0);
+    const hiddenRow = (await search({ manufacturerModelCode: '0650004' })).items;
+    expect(hiddenRow.find((r) => r.nNumber === '65G')).not.toHaveProperty('kitManufacturer');
+    expect(hiddenRow.find((r) => r.nNumber === '65G')).not.toHaveProperty('kitModel');
+    // 65H: public kit brand + non-matching kit model under same withheld builder -> visible!
+    expect(hiddenRow.find((r) => r.nNumber === '65H')).toMatchObject({
+      kitManufacturer: 'PUBLIC KIT BRAND',
+      kitModel: 'OTHER KIT MODEL',
+    });
+    expect(await service.lookupRegistration('N65G', ctx)).not.toHaveProperty('kitManufacturer');
+    expect(await service.lookupRegistration('N65G', ctx)).not.toHaveProperty('kitModel');
+
+    // Hidden apostrophe kit_mfr ('O''CONNOR BUILDER') must NOT block fallback to visible 'OCONNOR KIT CO'.
+    const oconnor = await search({ kitManufacturer: "O'Connor" });
+    expect(oconnor.totalCount).toBe(1);
+    expect(oconnor.items.map((r) => r.nNumber)).toEqual(['65K']);
+
+    // Current classification: 65N is visible.
+    expect((await search({ kitManufacturer: 'stale builder' })).totalCount).toBe(1);
+    expect((await search({ manufacturerModelCode: '0650005' })).items[0]).toMatchObject({
+      kitManufacturer: 'stale builder',
+      kitModel: 'stale model',
+    });
+
+    // Stale classification (generation moved on): 65N fails closed on lookup, search rows, WHERE, and totalCount!
+    handle.exec(`UPDATE ${REGISTRY_GENERATION_TABLE} SET generation = generation + 1`);
+    expect((await search({ kitManufacturer: 'stale builder' })).totalCount).toBe(0);
+    const staleSummary = (await search({ manufacturerModelCode: '0650005' })).items[0];
+    expect(staleSummary).not.toHaveProperty('kitManufacturer');
+    expect(staleSummary).not.toHaveProperty('kitModel');
+    const staleLookup = await service.lookupRegistration('N65N', ctx);
+    expect(staleLookup).not.toHaveProperty('kitManufacturer');
+    expect(staleLookup).not.toHaveProperty('kitModel');
+
+    // Missing classification record: 65N also fails closed on every surface.
+    handle.exec('DELETE FROM registry_classification');
+    expect((await search({ kitManufacturer: 'stale builder' })).totalCount).toBe(0);
+    expect(await service.lookupRegistration('N65N', ctx)).not.toHaveProperty('kitManufacturer');
+
+    // Public kit_mfr ('VANS AIRCRAFT INC') under private builder remains searchable even with missing classification!
+    expect((await search({ kitManufacturer: 'vans' })).totalCount).toBe(2);
+
+    // With redaction OFF, everything is visible and searchable.
+    const open = openService(path, false);
+    try {
+      expect((await search({ kitManufacturer: 'hidden self' }, open)).totalCount).toBe(1);
+      expect((await search({ kitManufacturer: 'stale builder' }, open)).totalCount).toBe(1);
+      expect(
+        (await search({ kitManufacturer: "O'Connor" }, open)).items.map((r) => r.nNumber),
+      ).toEqual(['65J']);
+    } finally {
+      await open.mirrorInstance.close();
+    }
+  });
+
+  it('uses idx_registration_kit_mfr_nocase for kitManufacturer queries', async () => {
+    const { issued, plan } = capturePreparedQueries(handle, (sql) =>
+      sql.includes('FROM registration AS r'),
+    );
+
+    await search({ kitManufacturer: 'vans' });
+    expect(issued.map(({ sql }) => sql.startsWith('SELECT count(*)'))).toEqual([true, false]);
+    for (const stmt of issued) {
+      expect(plan(stmt), stmt.sql).toContain('idx_registration_kit_mfr_nocase');
+    }
+  });
+
+  it('wires kitManufacturer, kit fields, format(), and #59/#65 descriptions through faa_search_registrations', async () => {
+    initRegistryService({
+      mirrorPath: path,
+      databaseUrl: 'https://example.invalid/unused.zip',
+      redactOwnerPii: true,
+    });
+    const toolCtx = createMockContext({ errors: searchRegistrationsTool.errors });
+    const out = await searchRegistrationsTool.handler(
+      { kitManufacturer: "Van's", limit: 25, offset: 0 },
+      toolCtx,
+    );
+    expect(out.registrations).toHaveLength(2);
+    expect(out.registrations[0]).toMatchObject({
+      nNumber: '65A',
+      kitManufacturer: 'VANS AIRCRAFT INC',
+      kitModel: 'RV-7',
+    });
+    const effectiveSchema = searchRegistrationsTool.output.extend(
+      searchRegistrationsTool.enrichment ?? {},
+    );
+    expect(() => effectiveSchema.parse({ ...out, ...getEnrichment(toolCtx) })).not.toThrow();
+    const block = searchRegistrationsTool.format?.(out)[0];
+    const text = block?.type === 'text' ? block.text : '';
+    expect(text).toContain('Kit: VANS AIRCRAFT INC RV-7');
+
+    // Blank kitManufacturer fails no_filters.
+    await expect(
+      searchRegistrationsTool.handler({ kitManufacturer: '  ', limit: 25, offset: 0 }, toolCtx),
+    ).rejects.toMatchObject({ data: { reason: 'no_filters' } });
+
+    // Descriptions & recoveries.
+    const makeModelDesc = searchRegistrationsTool.input.shape.makeModel.description ?? '';
+    expect(makeModelDesc).toMatch(/SR 22|adjacent/i);
+    expect(makeModelDesc).toMatch(/kitManufacturer/);
+    const noFiltersContract = searchRegistrationsTool.errors?.find(
+      (e) => e.reason === 'no_filters',
+    );
+    const ownerDisabledContract = searchRegistrationsTool.errors?.find(
+      (e) => e.reason === 'owner_search_disabled',
+    );
+    expect(noFiltersContract?.recovery).toContain('kitManufacturer');
+    expect(ownerDisabledContract?.recovery).toContain('kitManufacturer');
   });
 });

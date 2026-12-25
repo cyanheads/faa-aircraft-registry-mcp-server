@@ -14,6 +14,7 @@ import { getAircraftTypeTool } from '@/mcp-server/tools/definitions/get-aircraft
 import { getRegistrationStatusTool } from '@/mcp-server/tools/definitions/get-registration-status.tool.js';
 import { lookupRegistrationTool } from '@/mcp-server/tools/definitions/lookup-registration.tool.js';
 import { searchAircraftTypesTool } from '@/mcp-server/tools/definitions/search-aircraft-types.tool.js';
+import { searchEngineTypesTool } from '@/mcp-server/tools/definitions/search-engine-types.tool.js';
 import { searchRegistrationsTool } from '@/mcp-server/tools/definitions/search-registrations.tool.js';
 import {
   getRegistryService,
@@ -771,4 +772,373 @@ describe('faa_search_cancellations', () => {
       expect(statusText.includes('SPARSE AERO')).toBe(shown);
     },
   );
+});
+
+describe('engineType schema description (#56)', () => {
+  it('states that engineType reflects the registration record and can differ from the engine model reference type', () => {
+    const desc = lookupRegistrationTool.output.shape.engineType.description ?? '';
+    expect(desc).toMatch(/registration record/i);
+    expect(desc).toMatch(/differ/i);
+    expect(registrationResource.output?.shape.engineType.description).toBe(desc);
+  });
+});
+
+describe('pendingNNumberChange on lookup, resource, and status (#57)', () => {
+  beforeAll(() => initService(true));
+  afterAll(() => resetRegistryService());
+
+  it('surfaces pendingNNumberChange on structuredContent and format() text for active marks and omits when absent', async () => {
+    const handle = await getRegistryService().mirrorInstance.raw();
+    handle
+      .prepare(
+        `INSERT INTO reserved (n_number, registrant, street, type_reservation_code, reserve_date, n_number_for_change)
+         VALUES ('100FZ', 'HIDDEN RESERVER', '1 PRIVATE ST', 'CE', '2026-12-03', '12345')`,
+      )
+      .run();
+
+    const lookupOut = await lookupRegistrationTool.handler({ nNumber: 'N12345' }, lookupCtx);
+    const lookupBlock = lookupRegistrationTool.format?.(lookupOut)[0];
+    const lookupText = lookupBlock?.type === 'text' ? lookupBlock.text : '';
+    expect(lookupOut.pendingNNumberChange).toEqual({
+      nNumber: 'N100FZ',
+      typeReservation: { code: 'CE', label: 'N-Number change expired' },
+      reserveDate: '2026-12-03',
+    });
+    expect(lookupText).toContain('N100FZ');
+    expect(lookupText).toContain('N-Number change expired (CE)');
+    expect(lookupText).toContain('2026-12-03');
+    expect(lookupText).not.toContain('HIDDEN RESERVER');
+
+    const resourceOut = await registrationResource.handler(
+      { nNumber: 'N12345' },
+      { ...resourceCtx, uri: new URL('faa://registration/N12345') },
+    );
+    expect(resourceOut.pendingNNumberChange).toEqual(lookupOut.pendingNNumberChange);
+
+    const statusOut = await getRegistrationStatusTool.handler({ nNumber: 'N12345' }, statusCtx);
+    const statusBlock = getRegistrationStatusTool.format?.(statusOut)[0];
+    const statusText = statusBlock?.type === 'text' ? statusBlock.text : '';
+    expect(statusOut.pendingNNumberChange).toEqual(lookupOut.pendingNNumberChange);
+    expect(statusText).toContain('N100FZ');
+    expect(statusText).toContain('N-Number change expired (CE)');
+    expect(statusText).toContain('2026-12-03');
+
+    // Unreferenced mark omits pendingNNumberChange on both surfaces.
+    const plainLookup = await lookupRegistrationTool.handler({ nNumber: 'N5RP' }, lookupCtx);
+    expect(plainLookup).not.toHaveProperty('pendingNNumberChange');
+    const plainBlock = lookupRegistrationTool.format?.(plainLookup)[0];
+    expect(plainBlock?.type === 'text' ? plainBlock.text : '').not.toContain('Pending N-number');
+  });
+});
+
+describe('active registry file wording and non-valid status notices (#58)', () => {
+  beforeAll(async () => {
+    await initService(true);
+    const handle = await getRegistryService().mirrorInstance.raw();
+    const today = new Date().toISOString().slice(0, 10);
+    handle.exec(`
+      INSERT INTO registry_generation (id, owner, generation, loading, data_as_of)
+        VALUES (1, 'fixture', 1, 0, '${today}')
+        ON CONFLICT(id) DO UPDATE SET data_as_of = '${today}';
+      INSERT INTO registration (n_number, status_code) VALUES
+        ('100PV', '7'),
+        ('48814', '22'),
+        ('555RP', 'R'),
+        ('555RN', '25'),
+        ('555MM', 'M'),
+        ('555NN', 'N'),
+        ('555XX', 'X');
+    `);
+  });
+  afterAll(() => resetRegistryService());
+
+  it('keeps recordType enum values unchanged and renders active as "In the active registry file"', async () => {
+    expect(getRegistrationStatusTool.output.shape.recordType.options).toEqual([
+      'active',
+      'deregistered',
+      'reserved',
+      'unknown',
+    ]);
+    const out = await getRegistrationStatusTool.handler({ nNumber: 'N100PV' }, statusCtx);
+    expect(out.recordType).toBe('active');
+    const block = getRegistrationStatusTool.format?.(out)[0];
+    const text = block?.type === 'text' ? block.text : '';
+    expect(text).toContain('**Record type:** In the active registry file');
+    expect(text).not.toContain('Active registration');
+  });
+
+  it.each([
+    ['N100PV', "The FAA's status for this mark is Sale reported (7), not a valid registration."],
+    [
+      'N48814',
+      "The FAA's status for this mark is Revoked – Canceled (22), not a valid registration.",
+    ],
+    [
+      'N555RP',
+      "The FAA's status for this mark is Registration pending (R), not a valid registration.",
+    ],
+  ])(
+    'emits the non-valid status notice for %s on lookup and active status',
+    async (nNumber, expected) => {
+      const lCtx = createMockContext({ errors: lookupRegistrationTool.errors });
+      await lookupRegistrationTool.handler({ nNumber }, lCtx);
+      expect(getEnrichment(lCtx).notice).toBe(expected);
+
+      const sCtx = createMockContext({ errors: getRegistrationStatusTool.errors });
+      await getRegistrationStatusTool.handler({ nNumber }, sCtx);
+      expect(getEnrichment(sCtx).notice).toBe(expected);
+    },
+  );
+
+  it.each(['N12345', 'N555RN', 'N555MM', 'N555NN', 'N555XX'])(
+    'emits no status notice for no-notice active code on %s',
+    async (nNumber) => {
+      const lCtx = createMockContext({ errors: lookupRegistrationTool.errors });
+      await lookupRegistrationTool.handler({ nNumber }, lCtx);
+      expect(getEnrichment(lCtx).notice).toBeUndefined();
+
+      const sCtx = createMockContext({ errors: getRegistrationStatusTool.errors });
+      await getRegistrationStatusTool.handler({ nNumber }, sCtx);
+      expect(getEnrichment(sCtx).notice).toBeUndefined();
+    },
+  );
+
+  it('emits no status notice for deregistered records even with status 22', async () => {
+    const sCtx = createMockContext({ errors: getRegistrationStatusTool.errors });
+    const out = await getRegistrationStatusTool.handler({ nNumber: 'N404ER' }, sCtx);
+    expect(out.recordType).toBe('deregistered');
+    expect(out.status?.code).toBe('22');
+    expect(getEnrichment(sCtx).notice).toBeUndefined();
+  });
+
+  it('composes the status notice with a stale dataAsOf notice', async () => {
+    const handle = await getRegistryService().mirrorInstance.raw();
+    const prev = handle
+      .prepare<{ data_as_of: string | null }>(
+        'SELECT data_as_of FROM registry_generation WHERE id = 1',
+      )
+      .get()?.data_as_of;
+    handle.exec("UPDATE registry_generation SET data_as_of = '2020-01-01' WHERE id = 1");
+    try {
+      const sCtx = createMockContext({ errors: getRegistrationStatusTool.errors });
+      await getRegistrationStatusTool.handler({ nNumber: 'N100PV' }, sCtx);
+      const notice = getEnrichment(sCtx).notice ?? '';
+      expect(notice).toContain(
+        "The FAA's status for this mark is Sale reported (7), not a valid registration.",
+      );
+      expect(notice).toContain('more than seven days old');
+    } finally {
+      handle
+        .prepare('UPDATE registry_generation SET data_as_of = ? WHERE id = 1')
+        .run(prev ?? null);
+    }
+  });
+
+  it('uses active-registry-file wording on lookup and resource not_found and snapshotEnrichment.notice', async () => {
+    await expect(
+      lookupRegistrationTool.handler({ nNumber: 'N99999' }, lookupCtx),
+    ).rejects.toMatchObject({
+      data: { reason: 'not_found' },
+      message: expect.stringContaining('not in the active registry file'),
+    });
+    await expect(
+      registrationResource.handler(
+        { nNumber: 'N99999' },
+        { ...resourceCtx, uri: new URL('faa://registration/N99999') },
+      ),
+    ).rejects.toMatchObject({
+      data: { reason: 'not_found' },
+      message: expect.stringContaining('not in the active registry file'),
+    });
+    expect(lookupRegistrationTool.enrichment?.notice?.description).toBe(
+      'Refresh, status, limit, or search guidance when applicable.',
+    );
+  });
+});
+
+describe('faa_get_registration_status — recentDocuments output and format() (#62)', () => {
+  beforeAll(() => initService(true));
+  afterAll(() => resetRegistryService());
+
+  it('documents all four title/lien caveats in recentDocuments schema description', () => {
+    const desc = getRegistrationStatusTool.output.shape.recentDocuments.description ?? '';
+    expect(desc).toMatch(/acted on/i);
+    expect(desc).toMatch(/clear title/i);
+    expect(desc).toMatch(/S\/A.*CSC|CSC.*S\/A/i);
+    expect(desc).toMatch(/REL/i);
+  });
+
+  it('omits recentDocuments pre-refresh, then renders populated filings and empty state once loaded', async () => {
+    const preOut = await getRegistrationStatusTool.handler({ nNumber: 'N12345' }, statusCtx);
+    expect(preOut).not.toHaveProperty('recentDocuments');
+    const preBlock = getRegistrationStatusTool.format?.(preOut)[0];
+    expect(preBlock?.type === 'text' ? preBlock.text : '').not.toContain(
+      'Recently filed documents',
+    );
+
+    const handle = await getRegistryService().mirrorInstance.raw();
+    handle.exec(`
+      INSERT INTO registry_generation (id, owner, generation, loading, data_as_of)
+        VALUES (1, 'fixture', 1, 0, '2026-12-22')
+        ON CONFLICT(id) DO UPDATE SET generation = 1, loading = 0;
+      INSERT INTO registry_doc_index (id, generation) VALUES (1, 1);
+      INSERT INTO doc_index (n_number, doc_id, received_date, processing_date, doc_type_code) VALUES
+        ('12345', 'ARE018331449', '2026-12-18', '2026-12-18', 'BOS'),
+        ('12345', '', '2026-12-17', NULL, 'UNK');
+    `);
+
+    const loaded = await getRegistrationStatusTool.handler({ nNumber: 'N12345' }, statusCtx);
+    expect(loaded.recentDocuments).toEqual([
+      {
+        documentId: 'ARE018331449',
+        documentType: { code: 'BOS', label: 'Evidence of Ownership' },
+        receivedDate: '2026-12-18',
+        processingDate: '2026-12-18',
+      },
+      {
+        documentType: { code: 'UNK' },
+        receivedDate: '2026-12-17',
+      },
+    ]);
+    const loadedBlock = getRegistrationStatusTool.format?.(loaded)[0];
+    const loadedText = loadedBlock?.type === 'text' ? loadedBlock.text : '';
+    expect(loadedText).toContain('Evidence of Ownership (BOS)');
+    expect(loadedText).toContain('ARE018331449');
+    expect(loadedText).toContain('2026-12-18');
+    expect(loadedText).toContain('UNK');
+    expect(loadedText).toContain('2026-12-17');
+
+    // Empty-state line when loaded with 0 filings.
+    const empty = await getRegistrationStatusTool.handler({ nNumber: 'N99999' }, statusCtx);
+    expect(empty.recentDocuments).toEqual([]);
+    const emptyBlock = getRegistrationStatusTool.format?.(empty)[0];
+    const emptyText = emptyBlock?.type === 'text' ? emptyBlock.text : '';
+    expect(emptyText).toContain('Recently filed documents');
+    expect(emptyText).toMatch(/clear title/i);
+
+    // Full tool contract (output + enrichment schema validation + format rendering).
+    const contract = await runToolContract(getRegistrationStatusTool, { nNumber: 'N12345' });
+    expect(contract.isError, JSON.stringify(contract.structuredContent)).not.toBe(true);
+    expect(contract.structuredContent).toMatchObject({
+      recordType: 'active',
+      recentDocuments: expect.arrayContaining([
+        expect.objectContaining({
+          documentId: 'ARE018331449',
+          documentType: { code: 'BOS', label: 'Evidence of Ownership' },
+        }),
+      ]),
+    });
+  });
+});
+
+describe('faa_search_engine_types end-to-end tool contract (#64)', () => {
+  beforeAll(() => initService(true));
+  afterAll(() => resetRegistryService());
+
+  it('finds engine codes through RegistryService, renders both surfaces, and surfaces make mismatches', async () => {
+    const found = await runToolContract(searchEngineTypesTool, { model: 'IO-360' });
+    expect(found.isError, JSON.stringify(found.structuredContent)).not.toBe(true);
+    expect(found.structuredContent).toMatchObject({
+      totalCount: 1,
+      engineTypes: [
+        {
+          code: '41514',
+          make: 'LYCOMING',
+          model: 'IO-360-L2A',
+          engineType: { code: '1', label: 'Reciprocating' },
+          horsepower: 180,
+          activeRegistrations: 2,
+        },
+      ],
+    });
+    const text = found.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+    expect(text).toContain('LYCOMING IO-360-L2A');
+    expect(text).toContain('Code: 41514');
+    expect(text).toContain('Horsepower: 180 hp');
+    expect(text).toContain('Active registrations: 2');
+
+    const miss = await runToolContract(searchEngineTypesTool, {
+      model: 'IO-360',
+      make: 'NOPE*1',
+    });
+    expect(miss.isError, JSON.stringify(miss.structuredContent)).not.toBe(true);
+    expect(miss.structuredContent).toMatchObject({
+      totalCount: 0,
+      engineTypes: [],
+      notice: expect.stringContaining('with make "NOPE*1"'),
+    });
+    expect((miss.structuredContent as { notice?: string }).notice).toContain('LYCOMING (2)');
+    expect((miss.structuredContent as { notice?: string }).notice).not.toContain('NOPE\\*1');
+
+    const invalid = await runToolContract(searchEngineTypesTool, { model: '---' });
+    expect(invalid.isError).toBe(true);
+    expect(invalid.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'invalid_model',
+          recovery: { hint: expect.stringContaining('IO-520') },
+        },
+      },
+    });
+  });
+
+  it('names faa_search_engine_types in faa_search_registrations engineManufacturerModelCode description and invalid_engine_code recovery', () => {
+    expect(searchRegistrationsTool.input.shape.engineManufacturerModelCode.description).toContain(
+      'faa_search_engine_types',
+    );
+    const invalidEngine = searchRegistrationsTool.errors?.find(
+      (e) => e.reason === 'invalid_engine_code',
+    );
+    expect(invalidEngine?.recovery).toContain('faa_search_engine_types');
+  });
+});
+
+describe('groupBy effective-output schema parity on registrations and cancellations (#66)', () => {
+  beforeAll(() => initService(true));
+  afterAll(() => resetRegistryService());
+
+  const regEffectiveSchema = searchRegistrationsTool.output.extend(
+    searchRegistrationsTool.enrichment ?? {},
+  );
+  const cancelEffectiveSchema = searchCancellationsTool.output.extend(
+    searchCancellationsTool.enrichment ?? {},
+  );
+
+  it('satisfies effective schema for grouped registration pages (under-cap, truncated, past-end, empty)', async () => {
+    const cases: Parameters<typeof searchRegistrationsTool.handler>[0][] = [
+      { manufacturerModelCode: '2072714', groupBy: ['state'], limit: 25, offset: 0 },
+      { status: 'V', groupBy: ['aircraftType'], limit: 1, offset: 0 },
+      { status: 'V', groupBy: ['aircraftType'], limit: 1, offset: 99 },
+      { state: 'ZZ', groupBy: ['status'], limit: 25, offset: 0 },
+    ];
+    for (const input of cases) {
+      const ctx = createMockContext({ errors: searchRegistrationsTool.errors });
+      const out = await searchRegistrationsTool.handler(input, ctx);
+      const effective = { ...out, ...getEnrichment(ctx) };
+      expect(() => regEffectiveSchema.parse(effective)).not.toThrow();
+      expect(effective).toHaveProperty('groupCount');
+      expect(effective).toHaveProperty('groupBy');
+      expect(effective).toHaveProperty('groups');
+      expect(out.registrations).toEqual([]);
+    }
+  });
+
+  it('satisfies effective schema for grouped cancellation pages (under-cap, truncated, past-end, empty)', async () => {
+    const cases: Parameters<typeof searchCancellationsTool.handler>[0][] = [
+      { exportCountry: 'CANADA', groupBy: ['cancelYear'], limit: 25, offset: 0 },
+      { exportCountry: 'CANADA', groupBy: ['cancelYear'], limit: 1, offset: 0 },
+      { exportCountry: 'CANADA', groupBy: ['cancelYear'], limit: 1, offset: 99 },
+      { serialNumber: 'NO-SUCH-SN', groupBy: ['status'], limit: 25, offset: 0 },
+    ];
+    for (const input of cases) {
+      const ctx = createMockContext({ errors: searchCancellationsTool.errors });
+      const out = await searchCancellationsTool.handler(input, ctx);
+      const effective = { ...out, ...getEnrichment(ctx) };
+      expect(() => cancelEffectiveSchema.parse(effective)).not.toThrow();
+      expect(effective).toHaveProperty('groupCount');
+      expect(effective).toHaveProperty('groupBy');
+      expect(effective).toHaveProperty('groups');
+      expect(out.cancellations).toEqual([]);
+    }
+  });
 });

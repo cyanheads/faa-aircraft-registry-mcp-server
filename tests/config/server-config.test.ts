@@ -144,23 +144,29 @@ describe('FAA_CLAMP_LIMITS — search limit contract', () => {
     const { limit, advertised, clamp } = await freshSearch();
     expect(advertised).toMatchObject({ type: 'integer', minimum: 1, default: 25 });
     expect(advertised).not.toHaveProperty('maximum');
-    expect(limit.parse(500)).toBe(500);
-    expect(clamp(500)).toEqual({ limit: 200, notice: 'Requested limit 500; applied 200.' });
-    expect(clamp(200)).toEqual({ limit: 200 });
+    expect(advertised).toMatchObject({
+      description: expect.stringMatching(/1000[\s\S]*850 KB[\s\S]*465 KB/),
+    });
+    expect(limit.parse(1500)).toBe(1500);
+    expect(clamp(1000)).toEqual({ limit: 1000 });
+    expect(clamp(1500)).toEqual({ limit: 1000, notice: 'Requested limit 1500; applied 1000.' });
   });
 
-  it('advertises and enforces the 200 ceiling with false', async () => {
+  it('advertises and enforces the 1000 ceiling with false', async () => {
     vi.stubEnv('FAA_CLAMP_LIMITS', 'false');
     const { limit, advertised, clamp } = await freshSearch();
     expect(advertised).toMatchObject({
       type: 'integer',
       minimum: 1,
-      maximum: 200,
+      maximum: 1000,
       default: 25,
-      description: 'Page size from 1 to 200 (default 25).',
+      description: expect.stringMatching(
+        /^Page size from 1 to 1000 \(default 25\)\.[\s\S]*850 KB[\s\S]*465 KB/,
+      ),
     });
-    expect(limit.safeParse(201).success).toBe(false);
-    expect(clamp(200)).toEqual({ limit: 200 });
+    expect(limit.safeParse(1000).success).toBe(true);
+    expect(limit.safeParse(1001).success).toBe(false);
+    expect(clamp(1000)).toEqual({ limit: 1000 });
   });
 
   it.each([

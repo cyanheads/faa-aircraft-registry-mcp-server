@@ -16,7 +16,7 @@ export const registrationResource = resource('faa://registration/{nNumber}', {
   name: 'faa-registration',
   title: 'faa-aircraft-registry-mcp-server: registration record',
   description:
-    'Fetch the full decoded registration record for one US civil aircraft N-number — the same payload as faa_lookup_registration. Owner PII is redacted unless the deployment opts in.',
+    'Fetch the full decoded registration record for one US civil aircraft N-number from the active registry file (MASTER) — the same payload as faa_lookup_registration. Check status to verify whether the registration is valid. Owner PII is redacted unless the deployment opts in.',
   mimeType: 'application/json',
   cacheHint: { ttlMs: 3_600_000, cacheScope: 'private' },
   params: z.object({
@@ -34,7 +34,7 @@ export const registrationResource = resource('faa://registration/{nNumber}', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The N-number is well-formed but has no active registration.',
+      when: 'The N-number is well-formed but is not in the active registry file.',
       recovery:
         'Use the faa_get_registration_status tool to check for deregistered/reserved status, or faa_search_registrations to find the right N-number.',
     },
@@ -52,7 +52,10 @@ export const registrationResource = resource('faa://registration/{nNumber}', {
   async handler(params, ctx) {
     const record = await getRegistryService().lookupRegistration(params.nNumber, ctx);
     if (!record) {
-      throw ctx.fail('not_found', `No active registration for N-number "${params.nNumber}".`);
+      throw ctx.fail(
+        'not_found',
+        `N-number "${params.nNumber}" is not in the active registry file.`,
+      );
     }
     return record;
   },

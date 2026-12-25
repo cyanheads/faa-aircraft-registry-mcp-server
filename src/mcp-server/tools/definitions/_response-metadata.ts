@@ -12,7 +12,10 @@ export const snapshotEnrichment = {
     .date()
     .optional()
     .describe('Source date of the FAA registry snapshot, YYYY-MM-DD.'),
-  notice: z.string().optional().describe('Refresh, limit, or search guidance when applicable.'),
+  notice: z
+    .string()
+    .optional()
+    .describe('Refresh, status, limit, or search guidance when applicable.'),
 };
 
 /** Publish the date from the query snapshot and combine notices in one field. */
