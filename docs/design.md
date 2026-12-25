@@ -1,10 +1,12 @@
 # faa-aircraft-registry-mcp-server — Design
 
 The US civil aircraft registry as an offline lookup server. Decode an N-number to its
-aircraft, make/model, engine, and registered owner; search the registry by owner, type, or
-state; search cancellations by serial, model code, export country, or date; decode manufacturer/engine codes to specs; and resolve registration/airworthiness
-status across active, deregistered, and reserved records — all from the FAA's public-domain
-Releasable Aircraft Database, indexed on disk as SQLite + FTS5. Keyless, no runtime API.
+aircraft, make/model, engine, pending N-number change, and registered owner; search or group
+registrations by owner, type, status, kit manufacturer, or state; search or group cancellations
+by serial, model code, export country, or date; search aircraft and engine reference tables;
+and resolve active-file, deregistered, and reserved status with recent ownership/lien filings —
+all from the FAA's public-domain Releasable Aircraft Database, indexed on disk as SQLite + FTS5.
+Keyless, no runtime API.
 
 ---
 
@@ -14,14 +16,15 @@ Releasable Aircraft Database, indexed on disk as SQLite + FTS5. Keyless, no runt
 
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
-| `faa_lookup_registration` | The 80% tool. Decode one N-number to its full pre-joined record — aircraft make/model, engine, year, registrant state, registered owner, airworthiness, and registration status. One call resolves the MASTER → ACFTREF → ENGINE join and decodes all coded fields. The registrant state is returned in both redaction modes; the rest of the owner block only when unredacted. | `nNumber` (string, "N12345", "N-12345" or "12345") | `readOnlyHint: true`, `openWorldHint: false` |
-| `faa_search_registrations` | Search active registrations by exact serial, manufacturer/model code or engine code, make/model prefixes, state, aircraft type, airworthiness class, manufacture-year range, Mode S code, or owner when unredacted. Filters are AND-combined; hidden manufacturer names and models cannot drive matches. Summaries carry serials, model and engine codes, airworthiness class, and N-numbers. An unmatched Mode S search also names the N-number a US address encodes and returns it as `encodedNNumber`. | `ownerName?`, `makeModel?`, `manufacturerModelCode?`, `engineManufacturerModelCode?`, `serialNumber?`, `state?`, `aircraftType?`, `airworthinessClass?`, `yearManufacturedMin?`, `yearManufacturedMax?`, `modeSCode?`, `limit?`, `offset?` | `readOnlyHint: true`, `openWorldHint: false` |
-| `faa_search_cancellations` | Search DEREG cancellation rows by exact serial, manufacturer/model code (5 characters match every series, 6–7 exactly), export-country prefix, or cancel-date range, to trace an airframe across the N-numbers it has carried. Filters are AND-combined, blank is unset, at least one is required. Rows come newest cancel date first with undated rows last, then N-number, then ingestion order, and carry the mark, serial, code, make, model, status, export country, year, and Mode S hex. Make and model follow the status tool's gates; no owner name or address is returned or matched. | `serialNumber?`, `manufacturerModelCode?`, `exportCountry?`, `cancelDateFrom?`, `cancelDateTo?`, `limit?`, `offset?` | `readOnlyHint: true`, `openWorldHint: false` |
+| `faa_lookup_registration` | The 80% tool. Decode one N-number from the active registry file (`MASTER`) to its full pre-joined record — aircraft make/model, engine (`MASTER` `TYPE ENGINE` with `ENGINE`/`ACFTREF` fallback), year, registrant state, registered owner, airworthiness, registration status, and optional `pendingNNumberChange`. One call resolves the MASTER → ACFTREF → ENGINE join and decodes all coded fields. Emits a notice for non-valid FAA statuses; registrant state is returned in both redaction modes, while the rest of the owner block appears only when unredacted. | `nNumber` (string, "N12345", "N-12345" or "12345") | `readOnlyHint: true`, `openWorldHint: false` |
+| `faa_search_registrations` | Search or group (`groupBy`, 1–2 distinct dimensions) records in the active registry file (`MASTER`) by exact serial, manufacturer/model code or engine code, make/model prefixes, kit manufacturer prefix, state, aircraft type, airworthiness class, status, manufacture-year range, Mode S code, or owner when unredacted. Filters are AND-combined; hidden manufacturer names, models, and repeated kit aliases cannot drive matches. Summaries carry serials, model and engine codes, airworthiness class, kit fields, and N-numbers. An unmatched Mode S search also names the N-number a US address encodes and returns it as `encodedNNumber`. | `ownerName?`, `makeModel?`, `kitManufacturer?`, `manufacturerModelCode?`, `engineManufacturerModelCode?`, `serialNumber?`, `state?`, `aircraftType?`, `airworthinessClass?`, `status?`, `yearManufacturedMin?`, `yearManufacturedMax?`, `modeSCode?`, `groupBy?`, `limit?`, `offset?` | `readOnlyHint: true`, `openWorldHint: false` |
+| `faa_search_cancellations` | Search or group (`groupBy`, 1–2 distinct dimensions) DEREG cancellation rows by exact serial, manufacturer/model code (5 characters match every series, 6–7 exactly), export-country prefix (18-char FAA width, with spelling suggestions on miss), or cancel-date range, to trace an airframe across the N-numbers it has carried. Filters are AND-combined, blank is unset, at least one is required. Rows come newest cancel date first with undated rows last, then N-number, then ingestion order. Make and model follow the status tool's gates; no owner name or address is returned or matched. | `serialNumber?`, `manufacturerModelCode?`, `exportCountry?`, `cancelDateFrom?`, `cancelDateTo?`, `groupBy?`, `limit?`, `offset?` | `readOnlyHint: true`, `openWorldHint: false` |
 | `faa_search_aircraft_types` | Search the aircraft reference table by manufacturer/model name, category, or aircraft type to discover manufacturer-model codes and browse specs. Fills the discovery gap before `faa_get_aircraft_type`. | `query?`, `aircraftType?`, `category?`, `limit?`, `offset?` | `readOnlyHint: true`, `openWorldHint: false` |
 | `faa_get_aircraft_type` | Decode a 6–7-character manufacturer/model/series code to aircraft specs — make, model, category, aircraft type, engine type, engine count, seats, weight class, cruise speed, type-certificate data. | `code` (6–7-char alphanumeric) | `readOnlyHint: true`, `openWorldHint: false` |
-| `faa_get_registration_status` | Resolve current state in MASTER → RESERVED → DEREG order, with available cancellation history, aircraft identity, and export country. A cancellation's status describes its historical row. | `nNumber` (string, "N12345", "N-12345" or "12345") | `readOnlyHint: true`, `openWorldHint: false` |
+| `faa_search_engine_types` | Search the engine reference table (`ENGINE.txt`) by required model substring and optional manufacturer prefix (sliced to 10 characters), stripping spaces/punctuation and folding `O` to `0` on both sides, to discover five-digit engine codes, rated horsepower/thrust, and active US registration counts ordered by `activeRegistrations DESC, code ASC`. | `model`, `make?`, `limit?`, `offset?` | `readOnlyHint: true`, `openWorldHint: false` |
+| `faa_get_registration_status` | Resolve which FAA file holds a mark in MASTER → RESERVED → DEREG order (`recordType`), with non-valid status notices and `pendingNNumberChange` on active records, available cancellation history, and optional `recentDocuments` (rolling ~1-month `DOCINDEX.txt` window across all four `recordType`s). A cancellation's status describes its historical row. | `nNumber` (string, "N12345", "N-12345" or "12345") | `readOnlyHint: true`, `openWorldHint: false` |
 
-6 tools. All read-only, deterministic against the local index, `openWorldHint: false` (no live network at runtime).
+7 tools. All read-only, deterministic against the local index, `openWorldHint: false` (no live network at runtime).
 
 ### Tool error contracts
 
@@ -36,31 +39,36 @@ in the service layer, common to every tool.
 | `faa_lookup_registration` | `not_found` | `NotFound` | N-number normalized and valid but no active MASTER record | Call `faa_get_registration_status` to check if it is deregistered or reserved, or `faa_search_registrations` to find the right N-number. |
 | `faa_lookup_registration` | `invalid_n_number` | `ValidationError` | N-number fails domain validation after normalization | Provide a valid US N-number (1–5 chars after an optional "N" or "N-": leading digit 1–9, then digits, optionally one or two trailing letters; I and O unused). Example: N172SP. |
 | `faa_lookup_registration` | `owner_redacted` | *(not an error — `ownerRedacted: true` flag on success)* | — | — |
-| `faa_search_registrations` | `owner_search_disabled` | `ValidationError` | `ownerName` supplied while `FAA_REDACT_OWNER_PII` is on | Drop ownerName; search by makeModel, manufacturerModelCode, engineManufacturerModelCode, serialNumber, state, aircraftType, airworthinessClass, yearManufacturedMin, yearManufacturedMax, or modeSCode. |
-| `faa_search_registrations` | `no_filters` | `ValidationError` | No search filter supplied | Provide makeModel, manufacturerModelCode, engineManufacturerModelCode, serialNumber, state, aircraftType, airworthinessClass, yearManufacturedMin, yearManufacturedMax, or modeSCode (ownerName when PII is unredacted). |
+| `faa_search_registrations` | `owner_search_disabled` | `ValidationError` | `ownerName` supplied while `FAA_REDACT_OWNER_PII` is on | Drop ownerName; search by makeModel, kitManufacturer, manufacturerModelCode, engineManufacturerModelCode, serialNumber, state, aircraftType, airworthinessClass, status, yearManufacturedMin, yearManufacturedMax, or modeSCode. |
+| `faa_search_registrations` | `no_filters` | `ValidationError` | No search filter supplied | Provide makeModel, kitManufacturer, manufacturerModelCode, engineManufacturerModelCode, serialNumber, state, aircraftType, airworthinessClass, status, yearManufacturedMin, yearManufacturedMax, or modeSCode (ownerName when PII is unredacted). |
 | `faa_search_registrations` | `invalid_code` | `ValidationError` | manufacturerModelCode is malformed | Discover a 6–7-character alphanumeric code with `faa_search_aircraft_types`. |
-| `faa_search_registrations` | `invalid_engine_code` | `ValidationError` | engineManufacturerModelCode is not five digits | Pass the five-digit code from `faa_lookup_registration` or a search result, not an engine model name. |
+| `faa_search_registrations` | `invalid_engine_code` | `ValidationError` | engineManufacturerModelCode is not five digits | Use `faa_search_engine_types` to discover a five-digit code, or take it from `faa_lookup_registration` or a search result, not an engine model name. |
 | `faa_search_registrations` | `invalid_airworthiness_class` | `ValidationError` | airworthinessClass is not one digit from 1 to 9 | Provide 1 Standard through 9 Light Sport. |
+| `faa_search_registrations` | `invalid_status` | `ValidationError` | status is not one of the 41 known FAA status codes | Provide one FAA status code from 1–29 or A, D, E, M, N, R, S, T, V, W, X, Z. |
 | `faa_search_registrations` | `invalid_year_range` | `ValidationError` | yearManufacturedMin is later than yearManufacturedMax | Set the minimum no later than the maximum, or pass only one bound. |
+| `faa_search_registrations` | `invalid_group_by` | `ValidationError` | groupBy contains duplicate dimensions | Pass 1 or 2 distinct dimensions from state, status, aircraftType, airworthinessClass, yearManufactured, manufacturerModelCode, or engineManufacturerModelCode. |
 | `faa_search_cancellations` | `no_filters` | `ValidationError` | No search filter supplied | Provide at least one of serialNumber, manufacturerModelCode, exportCountry, cancelDateFrom, or cancelDateTo. |
 | `faa_search_cancellations` | `invalid_code` | `ValidationError` | manufacturerModelCode is not 5 or 6–7 alphanumeric characters | Pass the first five characters of a code to match every series, or a 6–7-character code from `faa_search_aircraft_types` to match one exactly. |
 | `faa_search_cancellations` | `invalid_date` | `ValidationError` | cancelDateFrom or cancelDateTo is not a calendar date written as YYYY-MM-DD | Pass each bound as a calendar date in YYYY-MM-DD form, such as 2019-07-04, or leave it blank. |
 | `faa_search_cancellations` | `invalid_date_range` | `ValidationError` | cancelDateFrom is later than cancelDateTo | Set cancelDateFrom on or before cancelDateTo, or pass only one bound. |
+| `faa_search_cancellations` | `invalid_group_by` | `ValidationError` | groupBy contains duplicate dimensions | Pass 1 or 2 distinct dimensions from exportCountry, cancelYear, status, airworthinessClass, yearManufactured, or manufacturerModelCode. |
 | `faa_search_aircraft_types` | `no_filters` | `ValidationError` | No search filter supplied | Provide a query, aircraftType, or category to search the reference table. |
 | `faa_get_aircraft_type` | `not_found` | `NotFound` | 6–7-char code well-formed but absent from ACFTREF | Use `faa_search_aircraft_types` to discover valid manufacturer-model codes by name. |
 | `faa_get_aircraft_type` | `invalid_code` | `ValidationError` | Code fails domain validation — not 6–7 uppercase alphanumeric characters | Use `faa_search_aircraft_types` to discover valid manufacturer-model codes by name. |
+| `faa_search_engine_types` | `invalid_model` | `ValidationError` | model contains no ASCII letters or digits | Provide an engine model containing at least one ASCII letter or digit, such as "IO-520", "O-320", or "CFM56". |
 | `faa_get_registration_status` | `invalid_n_number` | `ValidationError` | N-number fails domain validation after normalization | Provide a valid US N-number (see `faa_lookup_registration` above). |
 | `faa_get_registration_status` | *(otherwise none — `recordType: 'unknown'` is a valid success)* | — | — | — |
-| All six tools and registration resource | `mirror_loading` | `ServiceUnavailable` (retryable) | The replacement generation has not completed | Retry after the refresh completes; rerun mirror:refresh if the rebuild was interrupted. |
+| All seven tools and registration resource | `mirror_loading` | `ServiceUnavailable` (retryable) | The replacement generation has not completed | Retry after the refresh completes; rerun mirror:refresh if the rebuild was interrupted. |
 
 Exact search filters normalize trim/case in the service: `state` is two ASCII letters (including
 territories and military postal codes), `modeSCode` is six hex characters, `aircraftType` is
 one code from 1 Glider, 2 Balloon, 3 Blimp/Dirigible, 4 Fixed-wing single-engine, 5 Fixed-wing
 multi-engine, 6 Rotorcraft, 7 Weight-shift-control, 8 Powered Parachute, 9 Gyroplane, H Hybrid
 Lift, O Other, `category` is 1–3, `engineManufacturerModelCode` is five digits (leading zeros
-significant), and `airworthinessClass` is one digit from 1 to 9. Malformed nonblank values raise
+significant), `airworthinessClass` is one digit from 1 to 9, and `status` is one of the 41 FAA
+status codes (`1`–`29` or `A, D, E, M, N, R, S, T, V, W, X, Z`). Malformed nonblank values raise
 `ValidationError` with `invalid_state`, `invalid_mode_s_code`, `invalid_aircraft_type`,
-`invalid_category`, `invalid_engine_code` or `invalid_airworthiness_class` and
+`invalid_category`, `invalid_engine_code`, `invalid_airworthiness_class`, or `invalid_status` and
 recovery guidance; advertised string schemas remain unchanged. Blank filters are unset;
 well-shaped absent values return an empty success. `yearManufacturedMin` and
 `yearManufacturedMax` are inclusive integers from 1000 to 9999; a minimum later than the maximum
@@ -70,6 +78,17 @@ any year bound, including a maximum alone.
 grammar, and queries the existing `mfr_mdl_code` index exactly. A code alone is a sufficient
 filter. Discover codes with `faa_search_aircraft_types`, search registrations by code, then
 use `faa_lookup_registration` for details; names alone can span distinct reference codes.
+`kitManufacturer` trims, folds typographic punctuation, and slices to the FAA's 30-character
+`KIT MFR` width for a case-insensitive prefix range over `idx_registration_kit_mfr_nocase`;
+when the prefix contains an apostrophe and no visible stored `kit_mfr` matches it under the
+redaction gate, it retries with apostrophes stripped and re-sliced to 30 characters. Both
+`kitManufacturer` and `kitModel` appear on `faa_search_registrations` summaries under the same
+redaction gate as `faa_lookup_registration`.
+
+Typographic punctuation — dashes (`U+2010`–`U+2015`, `U+2212`), curly apostrophes
+(`U+2018`, `U+2019`), and non-breaking spaces (`U+00A0`, `U+202F`) — folds to ASCII `-`, `'`,
+and ` ` on `serialNumber`, `exportCountry`, `nNumber`, `cancelDateFrom`, `cancelDateTo`,
+`kitManufacturer`, and `faa_search_engine_types.make`.
 
 `serialNumber` trims surrounding whitespace and compares exactly with NOCASE collation,
 using a matching index. It preserves leading zeros, punctuation, and internal spaces; a
@@ -77,17 +96,21 @@ serial can belong to multiple manufacturers. Make/model text (`makeModel`, and `
 `faa_search_aircraft_types`) uses token prefixes, while owner text keeps whole-token matching as
 typed, with no expansion. A make/model term with 1–4 boundaries (a separator, or a letter/digit
 change) is also matched under its other join/split spellings, so `PA28` and `PA-28`, `PA-32R` and
-`PA32R`, `UH-1H` and `UH1H` find the same rows. The term as typed is always one of the
+`PA32R`, `UH-1H` and `UH1H` find the same rows. Each adjacent pair of space-separated typed terms
+is also matched as a single joined prefix phrase (`SR 22` → `SR22`, `de Havilland` → `DEHAVILLAND`,
+with boundary non-token characters stripped); joined pairs are not re-expanded, so two joins
+(`SR 22 T`) stay out of scope. The term as typed is always one of the
 alternatives, so no row the previous matching found is lost; a term with no boundary or more than
 four matches as typed, and a joined digit run is never split (`PA28181` does not find
-`PA-28-181`). A search adds at most 20 spelling variants, in term order; a term whose variants
-exceed what remains matches as typed, while a later term that fits still expands. In both modes a
-term with no letter or digit is ignored (`cessna - 172` = `cessna 172`; owner `JOHNSON & JOHNSON`
-searches `JOHNSON`) and a repeated term is matched once (in make/model, any spelling of the same
-designator is a repeat). Expanded spellings stay inside the withheld-builder scope: under
-redaction no withheld builder name is matched through an expanded designator. Where only the builder
-name or only the model is withheld, make/model terms must match the visible one alone; where both are,
-no term matches. Both searches count and page the same visible matches.
+`PA-28-181`). Intra-term expansions and adjacent-pair joins share the 20-variant budget, in term
+order; variants that exceed what remains are skipped, while a later term or pair that fits still
+expands. In both modes a term with no letter or digit is ignored (`cessna - 172` = `cessna 172`;
+owner `JOHNSON & JOHNSON` searches `JOHNSON`) and a repeated term is matched once (in make/model,
+any spelling of the same designator is a repeat). Expanded spellings stay inside the
+withheld-builder scope: under redaction no withheld builder name is matched through an expanded
+designator or joined pair. Where only the builder name or only the model is withheld, make/model
+terms must match the visible one alone; where both are, no term matches. Both searches count and
+page the same visible matches.
 
 Decision: the expansion is bounded by a variant budget rather than an input limit. Every
 realistic search stays fully expanded, it bounds the added query work, and the input schema is
@@ -100,8 +123,13 @@ cannot drift from the decoder. Accepted input is unchanged: a label such as "Rot
 `faa_search_cancellations` filters normalize in the service. `serialNumber` is exact, trimmed, and
 NOCASE like the registration search. `manufacturerModelCode` trims and uppercases; five
 characters (manufacturer + model) match every series, six or seven match one code exactly.
-`exportCountry` is a case-insensitive prefix of the FAA's spelling (`china` matches `CHINA PEOPLES
-REP`), run as a NOCASE range so the country index serves it. `cancelDateFrom` and `cancelDateTo` are
+`exportCountry` folds typographic punctuation, trims, and compares a case-insensitive prefix up to
+the FAA's 18-character `DEREG.txt` width (`china` matches `CHINA PEOPLES REP`, `"United Arab
+Emirates"` matches `UNITED ARAB EMIRAT`), run as a NOCASE range so `idx_dereg_export_country`
+serves it. When a search carrying `exportCountry` returns 0 rows and no stored `export_country`
+starts with the searched prefix, the notice lists up to 5 stored FAA spellings sharing a
+distinctive word (ranked by overlap count descending then alphabetically), or notes FAA 18-char
+abbreviations when none overlap. `cancelDateFrom` and `cancelDateTo` are
 inclusive calendar dates, leap days included; a malformed or impossible one raises `invalid_date`,
 `from` after `to` raises `invalid_date_range`, and an undated row never matches a bound. The input
 schema advertises each bound as blank (`const: ""`) or a `format: date` string, without a calendar
@@ -112,6 +140,35 @@ row. The tool shares the status history's row projection, so every make and mode
 both, and it selects and matches no owner or address column in either redaction mode. Serials repeat
 across builders and DEREG manufacture years often disagree with the active record, so rows are
 candidates for the caller to corroborate.
+
+`groupBy` on `faa_search_registrations` (7 dimensions: `state`, `status`, `aircraftType`,
+`airworthinessClass`, `yearManufactured`, `manufacturerModelCode`, `engineManufacturerModelCode`)
+and `faa_search_cancellations` (6 dimensions: `exportCountry`, `cancelYear`, `status`,
+`airworthinessClass`, `yearManufactured`, `manufacturerModelCode`) aggregates filtered matches
+into paged `groups[]` with `groupCount` and `totalCount`, returning `registrations: []` or
+`cancellations: []`. It requires 1 or 2 distinct dimensions (duplicates raise `invalid_group_by`)
+and still requires at least one filter. `yearManufactured` merges `NULL` and `0` into the missing
+bucket; `cancelYear` extracts the four-digit year from `cancel_date`. Groups order by `count DESC`
+then requested dimensions ascending with blank/missing values last. When `manufacturerModelCode` is
+requested, `aircraft_ref` is joined on the paged slice only under the same redaction gate as row
+queries.
+
+`faa_search_engine_types` (`src/services/registry/engine-search.ts`) scans `engine_ref` inside the
+request snapshot, normalizing both query and stored strings by uppercasing, stripping all
+non-ASCII-alphanumeric characters, and folding `O` to `0` (`"O-320"`, `"O 320"`, `"O320"` match
+identically). `model` is a required substring (must contain ≥1 ASCII letter or digit, else
+`invalid_model`); optional `make` is trimmed, folded, sliced to `ENGINE.txt`'s 10-character width
+before stripping, and prefix-matched. Matched engine codes count active registrations via the
+covering `registration_eng_mfr_mdl_code_idx` index (`json_each(?)`) and sort by
+`activeRegistrations DESC, code ASC`. When `model` matches rows in `engine_ref` but `make` matches
+none, the empty-result notice lists up to 15 available makes ordered by combined active
+registrations descending then make ascending.
+
+Non-valid status notices: `recordType` stays `'active' | 'deregistered' | 'reserved' | 'unknown'`,
+naming which FAA file holds the mark (`"In the active registry file"` in markdown). Because
+`MASTER` also holds pending, sold, expired, revoked, and unregistered marks, the 26 non-valid
+status codes (`2`–`7`, `9`–`13`, `16`–`23`, `27`, `29`, `D`, `E`, `R`, `W`, `Z`) emit a notice on
+`faa_lookup_registration` and `faa_get_registration_status` (`recordType: 'active'`).
 
 Decision: a five-character code matches every series. A re-registered airframe usually changes
 series, so matching only the full code would miss most of the cancellation rows that trace it.
@@ -154,8 +211,8 @@ comma-delimited `.txt` files. **The FAA has shipped the registration master both
 into nine parts (`MASTER-1.txt` through `MASTER-9.txt`, ~20 MB each, January 2026) and as a
 single `MASTER.txt` (November 2026), so the ingestor accepts either layout. Other files: `ACFTREF.txt` (aircraft
 make/model/series reference), `ENGINE.txt` (engine reference), `DEREG.txt` (deregistered
-aircraft), `RESERVED.txt` (reserved N-numbers), plus `DEALER.txt` and `DOCINDEX.txt` (out of
-scope). Refreshed daily at 11:30 PM Central.
+aircraft), `RESERVED.txt` (reserved N-numbers), optional `DOCINDEX.txt` (recent ownership and
+lien filings; Type 1 aircraft rows only), plus `DEALER.txt` (out of scope). Refreshed daily at 11:30 PM Central.
 
 **The shape of the work.** `MASTER` references `ACFTREF` and `ENGINE` by code; the registry
 is a relational join, not a flat lookup. The server pre-joins all three into a single SQLite
@@ -219,13 +276,15 @@ and mostly not bulk-published. The `faa-` name makes the scope obvious.
   detail. "Treat public surfaces as fully public" is satisfied by what the endpoint actually
   returns: aircraft identity, not owner PII. Ships to npm for local use either way.
 - **Truncation disclosure + pagination.** Search tools accept `limit` and `offset`. Every
-  response carries `totalCount` (via `ctx.enrich.total()`) so the agent never treats a partial
+  response carries `totalCount` (via `ctx.enrich.total()`) — plus `groupCount` when `groupBy` is
+  supplied — so the agent never treats a partial
   result set as complete. When more matches remain, enrichment reports `truncated`, `shown`,
   `cap`, and the `nextOffset` for the next page. Every disclosed
   omission therefore has a retrieval path — the ordering is total and stable across pages
-  (`registration.rowid` for registrations; for aircraft types, named manufacturers first, then withheld ones, each by model and code; for cancellations, cancel date newest first with undated rows last, then N-number and ingestion order),
+  (`registration.rowid` for registrations; for aircraft types, named manufacturers first, then withheld ones, each by model and code; for engine types, `activeRegistrations DESC, code ASC`; for cancellations, cancel date newest first with undated rows last, then N-number and ingestion order; for grouped queries, `count DESC` then requested dimensions ascending with blank/missing values last),
   so pages over an unchanged snapshot neither repeat nor skip rows. Limits default to 25 and
-  clamp to 200 with a notice, log, and counter; `FAA_CLAMP_LIMITS=false` restores strict rejection.
+  clamp to 1,000 with a notice, log, and counter (a full 1,000-row registration page is roughly
+  850 KB combined / ~465 KB JSON); `FAA_CLAMP_LIMITS=false` restores strict rejection.
 - **Source date.** Successful tool responses carry optional `dataAsOf` from the selected MASTER
   ZIP entry's DOS calendar date. Unknown dates and dates more than seven calendar days old
   get refresh guidance, composed with search notices. The date and rows come from the same
@@ -241,7 +300,7 @@ and mostly not bulk-published. The `faa-` name makes the scope obvious.
 
 | Service | Wraps | Used By |
 |:--------|:------|:--------|
-| `registry-service` | The on-disk SQLite + FTS5 index built from the FAA Releasable Aircraft Database (`MASTER` or `MASTER-1`…`MASTER-9`, `ACFTREF`, `ENGINE`, `DEREG`, `RESERVED`). Built via the framework `MirrorService` (`defineMirror` + `sqliteMirrorStore`). Owns query, join, decode, and PII redaction. | All 6 tools, the resource |
+| `registry-service` | The on-disk SQLite + FTS5 index built from the FAA Releasable Aircraft Database (`MASTER` or `MASTER-1`…`MASTER-9`, `ACFTREF`, `ENGINE`, `DEREG`, `RESERVED`, and optional `DOCINDEX`). Built via the framework `MirrorService` (`defineMirror` + `sqliteMirrorStore`). Owns query, join, decode, and PII redaction. | All 7 tools, the resource |
 
 This is a **server-as-source** design — the index is the source of truth at runtime, there is
 no upstream API to retry. The framework resilience table (retry/backoff/parse-classification)
@@ -266,7 +325,13 @@ The dataset is one ~1M-row corpus that changes daily but is queried far more tha
 
 - **Build the index out-of-band, never on server startup.** A `mirror:init` CLI script
   downloads `ReleasableAircraft.zip`, parses the `.txt` files (MASTER, single or in nine parts,
-  + ACFTREF + ENGINE + DEREG + RESERVED), pre-joins, and writes the SQLite file. The index is
+  + ACFTREF + ENGINE + DEREG + RESERVED + optional DOCINDEX), pre-joins, and writes the SQLite
+  file. During the `MASTER` join, `engine_type_code` takes `MASTER` `TYPE ENGINE` (falling back
+  to `ENGINE` then `ACFTREF` only when blank; `'0'` preserved — so a registration's `engineType`
+  can differ from the engine reference table's type), and `aircraft_type_code` takes `MASTER`
+  `TYPE AIRCRAFT` (falling back to `ACFTREF`). When `DOCINDEX.txt` is present, only Type 1
+  (aircraft) rows are ingested using `COLLATERAL` as the N-number (`PARTY` is never stored or
+  returned) and `registry_doc_index` is stamped with the lease generation. The index is
   created by running the bundled mirror CLI with `mirror:init` before the first query.
   The Docker image provides a writable `.mirror` directory. Use `docker exec` in the
   running container or run the CLI in a one-shot container with the same volume. An
@@ -351,9 +416,10 @@ registration row for fast single-call lookup, with FTS5 over the searchable text
   - **FTS5 columns:** `owner_name`, `make`, `model`, `other_names`, `city`.
   - **Indexes:** `n_number` (unique), `mode_s_code_hex`, `mfr_mdl_code`, `state`,
     `aircraft_type_code`, `serial_number COLLATE NOCASE`, `eng_mfr_mdl_code`,
-    `airworthiness_class_code`, `year_mfr`. The last three are declarative: an existing index
-    builds them on its first open after upgrade, holding the write lock, without a rebuild or a
-    migration of their own.
+    `airworthiness_class_code`, `year_mfr`, `status_code`, and `idx_registration_kit_mfr_nocase`
+    (`kit_mfr COLLATE NOCASE`). The declarative entries (`eng_mfr_mdl_code`,
+    `airworthiness_class_code`, `year_mfr`, `status_code`) and store v7's
+    `idx_registration_kit_mfr_nocase` build on first open after upgrade without a rebuild.
 - **`aircraft_ref`** (from `ACFTREF`): `code` (PK, 6–7-char), `mfr`, `model`, `aircraft_type_code`,
   `engine_type_code`, `category_code`, `builder_cert_code`, `num_engines`, `num_seats`,
   `weight_class`, `cruise_speed`, `tc_data_sheet`, `tc_data_holder`, `manufacturer_redacted`, `model_redacted`
@@ -386,13 +452,22 @@ registration row for fast single-call lookup, with FTS5 over the searchable text
     A rebuild drops them with the table wipe and builds them again once the DEREG rows are
     loaded, which costs less than maintaining them per insert; readers see `mirror_loading`
     until the rebuild completes, so no search runs while they are missing.
-- **`reserved`** (from `RESERVED`, status-resolution only): `n_number` (indexed),
-  `type_reservation_code`, `reserve_date`, `expiration_notice_date` (RESERVED EXP DATE, the
-  reservation's expiration date), `purge_date`,
-  `n_number_for_change`, plus registrant/address fields (redaction-gated).
+- **`reserved`** (from `RESERVED`, status resolution and pending N-number changes): `n_number`
+  (indexed), `type_reservation_code`, `reserve_date`, `expiration_notice_date` (RESERVED EXP DATE,
+  the reservation's expiration date), `purge_date`, `n_number_for_change` (indexed by
+  `idx_reserved_n_number_for_change` in store v7 so active records resolve `pendingNNumberChange`
+  directly without selecting PII columns), plus registrant/address fields (redaction-gated).
+- **`doc_index`** and **`registry_doc_index`** (store v7, from optional `DOCINDEX.txt`): Type 1
+  aircraft rows only — `n_number`, `doc_id`, `received_date`, `processing_date`, `doc_type_code`,
+  deduplicated on `(n_number, doc_id, received_date, doc_type_code)` keeping the latest non-null
+  `processing_date`, indexed by `idx_doc_index_n_number (n_number, received_date DESC)`. `PARTY`
+  is never stored or returned. `registry_doc_index` stamps the lease generation once ingest
+  finishes, so `faa_get_registration_status` returns `recentDocuments` (including `[]`) only when
+  `doc_index` was loaded for the served generation and omits the field before refresh or when the
+  archive lacked `DOCINDEX.txt`.
 
 Decode tables (status code, type-registrant, type-aircraft, type-engine, region, category,
-builder-cert, airworthiness class, reservation type, weight class) are small static maps in code, applied at
+builder-cert, airworthiness class, reservation type, weight class, document type) are small static maps in code, applied at
 query time — see Appendix. They are not stored in the index.
 Approved operations decode using the airworthiness class, preserving order, unknown codes,
 and the existing raw field. Lookup joins the engine reference's horsepower and thrust per engine;
@@ -411,7 +486,7 @@ their value without a label; blank or missing classes omit both fields.
 | Env Var | Required | Description |
 |:--------|:---------|:------------|
 | `FAA_REDACT_OWNER_PII` | No (defaults to `true` / redacted) | Fail-safe owner-PII redaction. When `true`/unset/malformed: withhold owner identity and classified builder names and models, and disable owner-name search. Set to `false` only on trusted local/self-host installs to expose full owner detail. Normalize unrecognized values to `true` before `z.stringbool()`. |
-| `FAA_CLAMP_LIMITS` | No (defaults to `true`) | Clamp search limits above 200 with a notice, log, and counter. `false` restores the advertised and enforced maximum. Parse explicitly with `z.stringbool()`. |
+| `FAA_CLAMP_LIMITS` | No (defaults to `true`) | Clamp search limits above 1,000 with a notice, log, and counter. `false` restores the advertised and enforced maximum. Parse explicitly with `z.stringbool()`. |
 | `FAA_MIRROR_PATH` | No (defaults to `.mirror/faa-registry.db`) | Filesystem path to the SQLite index file. Mount a volume here in production; the Docker image pre-creates the parent dir owned by the runtime user. |
 | `FAA_DATABASE_URL` | No (defaults to the FAA registry ZIP URL) | Source URL for `ReleasableAircraft.zip`, used by `mirror:init` / `mirror:refresh`. Overridable for a private/cached mirror; never read at request time. |
 
@@ -434,8 +509,9 @@ Goes in `src/config/server-config.ts` as its own Zod schema, lazy-parsed via `pa
    `src/cli/_mirror-context.ts`; compile them to `dist/cli/` for npm, MCPB, and Docker;
    wire daily `mirror:refresh` via `schedulerService` in `setup()`.
 3. **Read-only tools** — `faa_lookup_registration`, `faa_get_aircraft_type` (the two exact-key
-   lookups) first; then `faa_search_registrations`, `faa_search_aircraft_types` (FTS5); then
-   `faa_get_registration_status` (multi-file resolution) and `faa_search_cancellations` (indexed
+   lookups) first; then `faa_search_registrations`, `faa_search_aircraft_types` (FTS5), and
+   `faa_search_engine_types` (normalized engine reference + active counts); then
+   `faa_get_registration_status` (multi-file resolution + recent filings) and `faa_search_cancellations` (indexed
    DEREG search sharing its row projection).
 4. **Resource** — `faa://registration/{nNumber}` (shares the registry service and record schema).
 5. **Tests** — `createMockContext`; cover N-number normalization (with/without N, lowercase),
@@ -463,9 +539,15 @@ a definitive answer instead of a not-found for a known-but-inactive number.
 
 The cross-file order matters: an N-number can legitimately appear in `dereg` (cancelled) and
 later be re-issued in `reserved` or `registration`; active (MASTER) wins, so it is checked
-first, followed by current reservations. Every branch can carry available `cancellations`,
-newest first, without changing current-state precedence. An N-number can have belonged to
-different airframes: history is associated with the number, not presumed to describe one aircraft.
+first (also checking `reserved.n_number_for_change` for `pendingNNumberChange` and emitting a
+notice when `status` is one of the 26 non-valid codes), followed by current reservations. Every
+branch can carry available `cancellations`, newest first, without changing current-state
+precedence, and optional `recentDocuments` from `doc_index` across all four `recordType`s when
+loaded for the served generation (rolling ~1-month window — not a complete title history; a filing
+may already have been acted on; `[]` does not mean clear title; `S/A` or `CSC` does not prove a
+lien remains outstanding; `REL` does not name which lien it released). An N-number can have
+belonged to different airframes: history is associated with the number, not presumed to describe
+one aircraft.
 
 ---
 
@@ -573,7 +655,7 @@ All files are comma-delimited; fixed positions below are from the spec (the data
 header rows and trailing commas). Decode maps are applied at query time.
 
 **File set:** `MASTER.txt` or all nine `MASTER-1.txt`…`MASTER-9.txt` parts, plus `ACFTREF.txt`,
-`ENGINE.txt`, `DEREG.txt`, and `RESERVED.txt`. The ingester accepts either complete layout.
+`ENGINE.txt`, `DEREG.txt`, `RESERVED.txt`, and optional `DOCINDEX.txt`. The ingester accepts either complete layout.
 
 ### MASTER-{1..9}.txt (active registrations — 34 fields, 612-char record per row)
 
@@ -630,6 +712,13 @@ other.
 `N-NUMBER, REGISTRANT, STREET, STREET2, CITY, STATE, ZIP CODE, RSV DATE, TR (type reservation),
 EXP DATE (the reservation's expiration date), N-NUM-CHG, PURGE DATE.` **PII fields:** REGISTRANT, STREET, STREET2, CITY.
 
+### DOCINDEX.txt (recent ownership and lien filings — optional)
+
+`TYPE-COLLATERAL, COLLATERAL, PARTY, DOC-ID, DRDATE, PROCESSING-DATE, SERIAL-ID, DOC-TYPE.`
+Only Type 1 (`TYPE-COLLATERAL = 1`, aircraft) rows are ingested, using `COLLATERAL` as the
+N-number (never `SERIAL-ID`). `PARTY` is never stored or returned. Rolling ~1-month FAA filing
+window, optional in the archive manifest.
+
 ### Decode tables
 
 **Type Registrant / Type Registration:** 1 Individual · 2 Partnership · 3 Corporation ·
@@ -676,6 +765,10 @@ HD 2-year hold for cancelled N-numbers · FN Fee paid, notice sent · FP Fee pai
 to mfr-no fee, no expiry · MT Reserved to mfr-temporary · NC N-number change in process ·
 NN N-number change, expiry notice sent · CN N-number change, expire notice sent · CE N-number
 change expired.
+
+**Document Type (DOCINDEX DOC-TYPE):** BOS Evidence of Ownership · S/A Security Conveyance ·
+REL Lien Release · DIS Disclaimer · CSC Evidence of Ownership with Lien · CRT Court Documents ·
+REP Repossession.
 
 **Mode S note:** MASTER carries the transponder code in both octal (`MODE S CODE`) and
 hexadecimal (`MODE S CODE HEX`). The hex form is the ICAO 24-bit address that `opensky` keys
