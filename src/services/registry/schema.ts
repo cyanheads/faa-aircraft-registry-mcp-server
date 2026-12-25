@@ -29,6 +29,10 @@ export const REGISTRY_GENERATION_TABLE = 'registry_generation';
  * never write it, so a rebuild by one of them leaves it naming an older generation.
  */
 export const REGISTRY_CLASSIFICATION_TABLE = 'registry_classification';
+/** Recently filed aircraft ownership/lien documents from DOCINDEX.txt (Type 1 only). */
+export const DOC_INDEX_TABLE = 'doc_index';
+/** Generation marker proving doc_index was loaded for the served registry generation. */
+export const REGISTRY_DOC_INDEX_TABLE = 'registry_doc_index';
 
 /**
  * Column scopes for user-supplied search terms. Every free-text filter is
@@ -56,7 +60,7 @@ export function registrationStoreSpec(path: string): SqliteMirrorStoreSpec {
     path,
     table: REGISTRATION_TABLE,
     primaryKey: 'n_number',
-    version: 6,
+    version: 7,
     columns: {
       n_number: 'TEXT',
       serial_number: 'TEXT',
@@ -105,6 +109,7 @@ export function registrationStoreSpec(path: string): SqliteMirrorStoreSpec {
       { columns: ['eng_mfr_mdl_code'] },
       { columns: ['airworthiness_class_code'] },
       { columns: ['year_mfr'] },
+      { columns: ['status_code'] },
     ],
     migrations: [
       auxiliaryTablesMigration(),
@@ -113,6 +118,7 @@ export function registrationStoreSpec(path: string): SqliteMirrorStoreSpec {
       { version: 4, up: addClassificationRecord },
       { version: 5, up: addCancellationSearchIndexes },
       { version: 6, up: addCancellationCertificateColumns },
+      { version: 7, up: addDocIndexAndLookupIndexes },
     ],
   };
 }
@@ -339,5 +345,33 @@ function addCancellationCertificateColumns(handle: SqliteHandle): void {
     ALTER TABLE ${DEREG_TABLE} ADD COLUMN cert_issue_date TEXT;
     ALTER TABLE ${DEREG_TABLE} ADD COLUMN airworthiness_date TEXT;
     ALTER TABLE ${DEREG_TABLE} ADD COLUMN airworthiness_class_code TEXT;
+  `);
+}
+
+/**
+ * Add the optional DOCINDEX tables (`doc_index` + generation-scoped loaded marker)
+ * and lookup/search indexes on `reserved.n_number_for_change` and `registration.kit_mfr`.
+ * Pure DDL with IF NOT EXISTS so existing mirrors upgrade in place without a rebuild.
+ */
+function addDocIndexAndLookupIndexes(handle: SqliteHandle): void {
+  handle.exec(`
+    CREATE TABLE IF NOT EXISTS ${DOC_INDEX_TABLE} (
+      n_number TEXT NOT NULL,
+      doc_id TEXT NOT NULL DEFAULT '',
+      received_date TEXT NOT NULL DEFAULT '',
+      processing_date TEXT,
+      doc_type_code TEXT NOT NULL DEFAULT '',
+      UNIQUE(n_number, doc_id, received_date, doc_type_code)
+    );
+    CREATE INDEX IF NOT EXISTS idx_doc_index_n_number
+      ON ${DOC_INDEX_TABLE} (n_number, received_date DESC);
+    CREATE TABLE IF NOT EXISTS ${REGISTRY_DOC_INDEX_TABLE} (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      generation INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_reserved_n_number_for_change
+      ON ${RESERVED_TABLE} (n_number_for_change);
+    CREATE INDEX IF NOT EXISTS idx_registration_kit_mfr_nocase
+      ON ${REGISTRATION_TABLE} (kit_mfr COLLATE NOCASE);
   `);
 }

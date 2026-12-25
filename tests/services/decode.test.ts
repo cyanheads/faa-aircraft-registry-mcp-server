@@ -6,9 +6,14 @@ import { describe, expect, it } from 'vitest';
 import {
   AIRCRAFT_TYPE_CODE_LIST,
   decodeApprovedOperations,
+  decodeDocumentType,
   decodeStatusCode,
   decodeTypeAircraft,
   decodeWeightClass,
+  isValidStatusCode,
+  NON_VALID_STATUS_CODES,
+  nonValidStatusNotice,
+  STATUS_CODE,
 } from '@/services/registry/decode.js';
 
 describe('aircraft type code list', () => {
@@ -136,6 +141,109 @@ describe('weight decoder', () => {
   it('omits labels for unknown, blank and absent classes', () => {
     for (const value of ['CLASS 5', 'ODD CLASS', '', ' ', null, undefined]) {
       expect(decodeWeightClass(value)).toBeUndefined();
+    }
+  });
+});
+
+describe('status code partition and non-valid status notice (#58)', () => {
+  const noticeCodes = [
+    '2',
+    '3',
+    '4',
+    '5',
+    '6',
+    '7',
+    '9',
+    '10',
+    '11',
+    '12',
+    '13',
+    '16',
+    '17',
+    '18',
+    '19',
+    '20',
+    '21',
+    '22',
+    '23',
+    '27',
+    '29',
+    'D',
+    'E',
+    'R',
+    'W',
+    'Z',
+  ] as const;
+  const noNoticeCodes = [
+    'V',
+    'M',
+    'T',
+    'N',
+    'A',
+    'S',
+    'X',
+    '1',
+    '8',
+    '14',
+    '15',
+    '24',
+    '25',
+    '26',
+    '28',
+  ] as const;
+
+  it('partitions all 41 STATUS_CODE entries into 26 notice codes and 15 no-notice codes with zero overlap', () => {
+    const allCodes = Object.keys(STATUS_CODE);
+    expect(allCodes).toHaveLength(41);
+    expect(NON_VALID_STATUS_CODES.size).toBe(26);
+    expect(noticeCodes).toHaveLength(26);
+    expect(noNoticeCodes).toHaveLength(15);
+
+    const noticeSet = new Set<string>(noticeCodes);
+    const noNoticeSet = new Set<string>(noNoticeCodes);
+    expect([...NON_VALID_STATUS_CODES].sort()).toEqual([...noticeSet].sort());
+    for (const code of noticeSet) expect(noNoticeSet.has(code)).toBe(false);
+    expect([...noticeSet, ...noNoticeSet].sort()).toEqual([...allCodes].sort());
+  });
+
+  it.each(noticeCodes)('emits exact notice for non-valid status code %s', (code) => {
+    const label = decodeStatusCode(code);
+    expect(label).toBeDefined();
+    expect(nonValidStatusNotice(` ${code.toLowerCase()} `)).toBe(
+      `The FAA's status for this mark is ${label} (${code}), not a valid registration.`,
+    );
+    expect(isValidStatusCode(` ${code.toLowerCase()} `)).toBe(true);
+  });
+
+  it.each(noNoticeCodes)('emits no notice for valid/notice status code %s', (code) => {
+    expect(nonValidStatusNotice(code)).toBeUndefined();
+    expect(isValidStatusCode(code)).toBe(true);
+  });
+
+  it('rejects unknown, blank, and prototype-property keys in isValidStatusCode and nonValidStatusNotice', () => {
+    for (const code of ['', ' ', 'B', 'C', '30', 'toString', 'constructor', null, undefined]) {
+      expect(isValidStatusCode(code)).toBe(false);
+      expect(nonValidStatusNotice(code)).toBeUndefined();
+    }
+  });
+});
+
+describe('document type decoder (#62)', () => {
+  it.each([
+    ['BOS', 'Evidence of Ownership'],
+    ['S/A', 'Security Conveyance'],
+    ['REL', 'Lien Release'],
+    ['DIS', 'Disclaimer'],
+    ['CSC', 'Evidence of Ownership with Lien'],
+    ['CRT', 'Court Documents'],
+    ['REP', 'Repossession'],
+  ])('decodes FAA DOC-TYPE %s', (code, label) => {
+    expect(decodeDocumentType(` ${code.toLowerCase()} `)).toBe(label);
+  });
+
+  it('omits labels for unknown, blank, and absent document types', () => {
+    for (const value of ['UNKNOWN', 'ZZZ', '', ' ', 'constructor', null, undefined]) {
+      expect(decodeDocumentType(value)).toBeUndefined();
     }
   });
 });

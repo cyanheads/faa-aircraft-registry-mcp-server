@@ -17,7 +17,7 @@ function decode(
   if (code === null || code === undefined) return;
   const key = code.trim().toUpperCase();
   if (key === '') return;
-  return map[key];
+  return Object.hasOwn(map, key) ? map[key] : undefined;
 }
 
 /** Type Registrant (MASTER) / Type Registration (DEREG). */
@@ -65,9 +65,9 @@ const TYPE_ENGINE: Readonly<Record<string, string>> = {
 
 /**
  * Status Code (MASTER / DEREG). Letters from the dictionary plus the numeric
- * 1–29 notice/expiry/cancellation lifecycle states.
+ * 1–29 notice/expiry/cancellation lifecycle states (41 total codes).
  */
-const STATUS_CODE: Readonly<Record<string, string>> = {
+export const STATUS_CODE: Readonly<Record<string, string>> = {
   A: 'Triennial form mailed, not returned by USPS',
   D: 'Expired Dealer',
   E: 'Revoked by enforcement',
@@ -273,6 +273,72 @@ const TYPE_RESERVATION: Readonly<Record<string, string>> = {
 };
 
 /**
+ * The 26 FAA status codes that do not represent a valid registration. Disjoint
+ * from and complementary to the 15 no-notice codes (`V`, `M`, `T`, `N`, `A`, `S`,
+ * `X`, `1`, `8`, `14`, `15`, `24`, `25`, `26`, `28`) covering all 41
+ * {@link STATUS_CODE} entries.
+ */
+export const NON_VALID_STATUS_CODES: ReadonlySet<string> = new Set([
+  '2',
+  '3',
+  '4',
+  '5',
+  '6',
+  '7',
+  '9',
+  '10',
+  '11',
+  '12',
+  '13',
+  '16',
+  '17',
+  '18',
+  '19',
+  '20',
+  '21',
+  '22',
+  '23',
+  '27',
+  '29',
+  'D',
+  'E',
+  'R',
+  'W',
+  'Z',
+]);
+
+/** Whether `code` (trimmed, case-insensitive) is one of the 41 known FAA status codes. */
+export function isValidStatusCode(code?: string | null): boolean {
+  return decodeStatusCode(code) !== undefined;
+}
+
+/**
+ * Notice emitted on active-registry-file responses when a mark's FAA status code
+ * is not a valid registration. Returns `undefined` for valid/notice/renewal codes
+ * and absent/unknown codes.
+ */
+export function nonValidStatusNotice(code?: string | null): string | undefined {
+  if (code === null || code === undefined) return;
+  const key = code.trim().toUpperCase();
+  if (!NON_VALID_STATUS_CODES.has(key)) return;
+  const label = decodeStatusCode(key);
+  return label
+    ? `The FAA's status for this mark is ${label} (${key}), not a valid registration.`
+    : `The FAA's status for this mark is ${key}, not a valid registration.`;
+}
+
+/** Document Type — DOCINDEX DOC-TYPE (aircraft collateral). */
+const DOCUMENT_TYPE: Readonly<Record<string, string>> = {
+  BOS: 'Evidence of Ownership',
+  'S/A': 'Security Conveyance',
+  REL: 'Lien Release',
+  DIS: 'Disclaimer',
+  CSC: 'Evidence of Ownership with Lien',
+  CRT: 'Court Documents',
+  REP: 'Repossession',
+};
+
+/**
  * Every aircraft type code with its label, in code order (`1 Glider, …, O Other`).
  * Input descriptions and error text interpolate this so they cannot drift from
  * the decoder.
@@ -290,6 +356,7 @@ export const decodeAirworthinessClass = (c?: string | null) => decode(AIRWORTHIN
 export const decodeAircraftCategory = (c?: string | null) => decode(AIRCRAFT_CATEGORY, c);
 export const decodeBuilderCert = (c?: string | null) => decode(BUILDER_CERT, c);
 export const decodeTypeReservation = (c?: string | null) => decode(TYPE_RESERVATION, c);
+export const decodeDocumentType = (c?: string | null) => decode(DOCUMENT_TYPE, c);
 /** Decode the FAA maximum gross takeoff weight range without replacing the raw class. */
 export const decodeWeightClass = (c?: string | null) => decode(WEIGHT_CLASS, c);
 

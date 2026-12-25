@@ -1144,3 +1144,317 @@ describe('aircraft models that name a registrant', () => {
     }
   });
 });
+
+/**
+ * Issue #56: MASTER TYPE ENGINE and TYPE AIRCRAFT take precedence over ENGINE /
+ * ACFTREF, preserving '0' (None) and falling back only when blank.
+ */
+describe('MASTER engineType and aircraftType precedence (#56)', () => {
+  const databaseUrl = 'https://example.invalid/registry.zip';
+  const ctx = createMockContext();
+
+  it('prefers MASTER TYPE ENGINE and TYPE AIRCRAFT, keeps 0, falls back only when blank, and updates search', async () => {
+    const mirrorPath = tempDbPath();
+    const mirror = createRegistryMirror({ mirrorPath, databaseUrl });
+    const zip = makeZip([
+      {
+        name: 'ENGINE.txt',
+        data: Buffer.from(
+          [
+            'CODE,MFR,MODEL,TYPE,HORSEPOWER,THRUST',
+            '41533,LYCOMING,TI0-540 SER,2,00310,000000',
+            '03020,ALLISON,250-C20 SER,2,00420,000000',
+            '52034,P&W,PT6A SERIES,1,00500,000000',
+            '99901,BLANK ENGINE CO,BE-1,,00150,000000',
+          ].join('\n'),
+        ),
+      },
+      {
+        name: 'ACFTREF.txt',
+        data: Buffer.from(
+          [
+            'CODE,MFR,MODEL,TYPE-ACFT,TYPE-ENG,AC-CAT,BUILD-CERT-IND,NO-ENG,NO-SEATS',
+            '7103212,PIPER,PA-32-300,4,1,1,0,01,006',
+            '1181001,BELL,206B,6,3,1,0,01,005',
+            '2075101,CESSNA,208B,4,2,1,0,01,014',
+            '1500021,SCHLEICHER,ASK 21,1,1,1,0,00,002',
+            '8880001,FALLBACK AIR,FB-1,5,4,1,0,02,006',
+          ].join('\n'),
+        ),
+      },
+      { name: 'DEREG.txt', data: Buffer.from('N-NUMBER\n') },
+      { name: 'RESERVED.txt', data: Buffer.from('N-NUMBER\n') },
+      {
+        name: 'MASTER.txt',
+        data: Buffer.from(
+          [
+            'N-NUMBER,SERIAL NUMBER,MFR MDL CODE,ENG MFR MDL,TYPE AIRCRAFT,TYPE ENGINE,STATUS CODE',
+            // Real 2026-12-22 sample: N100BJ — MASTER says 1 (Reciprocating), ENGINE 41533 says 2 (Turbo-prop).
+            '100BJ,32-40077,7103212,41533,4,1,V',
+            // Bell 206B — MASTER says 3 (Turbo-shaft), ENGINE 03020 says 2 (Turbo-prop).
+            '206BB,SN-206,1181001,03020,6,3,V',
+            // Cessna 208B — MASTER says 2 (Turbo-prop), ENGINE 52034 says 1 (Reciprocating).
+            '208CC,SN-208,2075101,52034,4,2,V',
+            // Zero preservation: MASTER TYPE ENGINE = '0' (None) must NOT fall back to ENGINE ('2') or ACFTREF ('1').
+            '500GL,SN-GL,1500021,41533,1,0,V',
+            // Blank MASTER TYPE ENGINE falls back to ENGINE ('2'); blank TYPE AIRCRAFT falls back to ACFTREF ('5').
+            '501FB,SN-FB1,8880001,41533,,,V',
+            // Blank MASTER TYPE ENGINE + blank ENGINE TYPE falls back to ACFTREF ('4'); MASTER TYPE AIRCRAFT ('6') overrides ACFTREF ('5').
+            '502FB,SN-FB2,8880001,99901,6,,V',
+          ].join('\n'),
+        ),
+      },
+    ]);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(zip));
+    const service = new RegistryService({ mirrorPath, databaseUrl, redactOwnerPii: true });
+    try {
+      await mirror.runSync({ mode: 'init' });
+
+      const n100bj = await service.lookupRegistration('N100BJ', ctx);
+      expect(n100bj?.engineType).toEqual({ code: '1', label: 'Reciprocating' });
+      expect(n100bj?.engineMake).toBe('LYCOMING');
+      expect(n100bj?.engineModel).toBe('TI0-540 SER');
+      expect(n100bj?.engineHorsepower).toBe(310);
+      expect(n100bj?.aircraftType).toEqual({ code: '4', label: 'Fixed-wing single-engine' });
+
+      expect((await service.lookupRegistration('N206BB', ctx))?.engineType).toEqual({
+        code: '3',
+        label: 'Turbo-shaft',
+      });
+      expect((await service.lookupRegistration('N208CC', ctx))?.engineType).toEqual({
+        code: '2',
+        label: 'Turbo-prop',
+      });
+      // '0' preserved — must not fall back to ENGINE or ACFTREF.
+      expect((await service.lookupRegistration('N500GL', ctx))?.engineType).toEqual({
+        code: '0',
+        label: 'None',
+      });
+      // Blank MASTER falls back to ENGINE for engine type and ACFTREF for aircraft type.
+      const fb1 = await service.lookupRegistration('N501FB', ctx);
+      expect(fb1?.engineType).toEqual({ code: '2', label: 'Turbo-prop' });
+      expect(fb1?.aircraftType).toEqual({ code: '5', label: 'Fixed-wing multi-engine' });
+      // Blank MASTER + blank ENGINE falls back to ACFTREF for engine type; MASTER overrides aircraft type.
+      const fb2 = await service.lookupRegistration('N502FB', ctx);
+      expect(fb2?.engineType).toEqual({ code: '4', label: 'Turbo-jet' });
+      expect(fb2?.aircraftType).toEqual({ code: '6', label: 'Rotorcraft' });
+
+      // Search filtering by aircraftType reflects the MASTER-overridden value on N502FB.
+      const rotorcraft = await service.searchRegistrations(
+        { aircraftType: '6', limit: 25, offset: 0 },
+        ctx,
+      );
+      expect(rotorcraft.items.map((r) => r.nNumber).sort()).toEqual(['206BB', '502FB']);
+
+      // faa_get_aircraft_type stays from ACFTREF (unchanged).
+      const acftType = await service.getAircraftType('8880001', ctx);
+      expect(acftType?.aircraftType).toEqual({ code: '5', label: 'Fixed-wing multi-engine' });
+      expect(acftType?.engineType).toEqual({ code: '4', label: 'Turbo-jet' });
+    } finally {
+      fetch.mockRestore();
+      await Promise.all([mirror.close(), service.mirrorInstance.close()]);
+    }
+  });
+});
+
+/**
+ * Issue #57: ingestReserved normalizes non-blank N-NUM-CHG via normalizeNNumber.
+ */
+describe('RESERVED N-NUM-CHG normalization (#57)', () => {
+  const databaseUrl = 'https://example.invalid/registry.zip';
+
+  it('normalizes leading N, N-, case, and whitespace on N-NUM-CHG and stores null for blank', async () => {
+    const mirrorPath = tempDbPath();
+    const mirror = createRegistryMirror({ mirrorPath, databaseUrl });
+    const zip = makeZip([
+      { name: 'ENGINE.txt', data: Buffer.from(engineTxt) },
+      { name: 'ACFTREF.txt', data: Buffer.from(acftrefTxt) },
+      { name: 'DEREG.txt', data: Buffer.from('N-NUMBER\n') },
+      { name: 'MASTER.txt', data: Buffer.from('N-NUMBER\n1WB\n') },
+      {
+        name: 'RESERVED.txt',
+        data: Buffer.from(
+          [
+            'N-NUMBER,REGISTRANT,TR,RSV DATE,N-NUM-CHG',
+            '100FZ,PRIVATE RESERVER,NC,20261203,N1WB',
+            '101FZ,PRIVATE RESERVER,NN,20261204, n-1wb ',
+            '102FZ,PRIVATE RESERVER,CN,20261205,1wb',
+            '103FZ,PRIVATE RESERVER,FP,20261206,',
+          ].join('\n'),
+        ),
+      },
+    ]);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(zip));
+    try {
+      await mirror.runSync({ mode: 'init' });
+      const handle = await mirror.raw();
+      const rows = handle
+        .prepare('SELECT n_number, n_number_for_change FROM reserved ORDER BY n_number')
+        .all();
+      expect(rows).toEqual([
+        { n_number: '100FZ', n_number_for_change: '1WB' },
+        { n_number: '101FZ', n_number_for_change: '1WB' },
+        { n_number: '102FZ', n_number_for_change: '1WB' },
+        { n_number: '103FZ', n_number_for_change: null },
+      ]);
+    } finally {
+      fetch.mockRestore();
+      await mirror.close();
+    }
+  });
+});
+
+/**
+ * Issue #62: optional DOCINDEX.txt ingestion, Type 1 filtering, COLLATERAL
+ * normalization, deduplication keeping latest processing_date, PARTY exclusion,
+ * and generation-scoped loaded marker.
+ */
+describe('DOCINDEX.txt ingestion and generation marker (#62)', () => {
+  const databaseUrl = 'https://example.invalid/registry.zip';
+  const ctx = createMockContext();
+  const baseEntries: ZipInput[] = [
+    { name: 'ENGINE.txt', data: Buffer.from(engineTxt) },
+    { name: 'ACFTREF.txt', data: Buffer.from(acftrefTxt) },
+    { name: 'DEREG.txt', data: Buffer.from('N-NUMBER,CANCEL DATE\n404DR,20200615\n') },
+    { name: 'RESERVED.txt', data: Buffer.from('N-NUMBER,TR,RSV DATE\n777RZ,FP,20260101\n') },
+    { name: 'MASTER.txt', data: Buffer.from('N-NUMBER,STATUS CODE\n100MA,V\n200NA,V\n') },
+  ];
+
+  it('omits recentDocuments when the archive lacks DOCINDEX.txt', async () => {
+    const mirrorPath = tempDbPath();
+    const mirror = createRegistryMirror({ mirrorPath, databaseUrl });
+    const service = new RegistryService({ mirrorPath, databaseUrl, redactOwnerPii: true });
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response(makeZip(baseEntries)));
+    try {
+      await mirror.runSync({ mode: 'init' });
+      const status = await service.getRegistrationStatus('N100MA', ctx);
+      expect(status.recordType).toBe('active');
+      expect(status).not.toHaveProperty('recentDocuments');
+    } finally {
+      fetch.mockRestore();
+      await Promise.all([mirror.close(), service.mirrorInstance.close()]);
+    }
+  });
+
+  it('ingests Type 1 rows from COLLATERAL, deduplicates keeping latest processing_date, excludes PARTY, and clears on refresh without DOCINDEX', async () => {
+    const mirrorPath = tempDbPath();
+    const mirror = createRegistryMirror({ mirrorPath, databaseUrl });
+    const service = new RegistryService({ mirrorPath, databaseUrl, redactOwnerPii: true });
+    // Includes real 2026-12-22 N100MA rows (duplicate blank-ID REL + duplicate non-blank BOS)
+    // plus non-aircraft collateral types (2, 3, 5, 9), differing PROCESSING-DATE, PARTY populated,
+    // and rows across reserved/deregistered/unknown marks.
+    const docIndexTxt = [
+      'TYPE-COLLATERAL,COLLATERAL,PARTY,DOC-ID,DRDATE,PROCESSING-DATE,CORR-DATE,CORR-ID,SERIAL-ID,DOC-TYPE,',
+      '1,100MA,SECRET PARTY NAME,ARE018331449,20261218,20261218,,,750-0087,BOS,',
+      '1,N100MA,OTHER PARTY,ARE018331449,20261218,20261219,,,750-0087,BOS,',
+      '1,100MA,ANOTHER PARTY,ARE018331449,20261218,20261217,,,750-0087,BOS,',
+      '1,100MA,PARTY THREE,,20261218,20261218,,,750-0087,REL,',
+      '1,100MA,PARTY FOUR,,20261218,20261220,,,750-0087,REL,',
+      '1,100MA,,,20261218,,,,750-0087,REL,',
+      // Non-aircraft collateral types (2, 3, 5, 9) must be excluded.
+      '2,100MA,ENG PARTY,,20261216,20261216,,,P99179,S/A,',
+      '3,100MA,PROP PARTY,,20261216,20261216,,,PR123,DIS,',
+      '5,100MA,LOC PARTY,,20261216,20261216,,,LOC1,CSC,',
+      '9,100MA,OTHER PARTY,,20261216,20261216,,,OTH1,CRT,',
+      // Ensure COLLATERAL (not SERIAL-ID) is used as the N-number: SERIAL-ID looks like a valid N-number.
+      '1,404DR,DEREG PARTY,DOC-DEREG,20261210,, , ,200NA,REP,',
+      // Reserved and unknown marks with filings, plus an unknown DOC-TYPE code.
+      '1,777RZ,,DOC-RSV,20261212,20261213,,,SER-777,S/A,',
+      '1,888UN,,, ,20261211,,,SER-888,ZZZ,',
+    ].join('\n');
+
+    const withDocs = makeZip([
+      ...baseEntries,
+      { name: 'DOCINDEX.txt', data: Buffer.from(docIndexTxt) },
+    ]);
+    const withoutDocs = makeZip(baseEntries);
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(async () => new Response(withDocs))
+      .mockImplementationOnce(async () => new Response(withoutDocs));
+
+    try {
+      await mirror.runSync({ mode: 'init' });
+
+      // PARTY must never appear anywhere in doc_index.
+      const handle = await mirror.raw();
+      const rawDump = JSON.stringify(handle.prepare('SELECT * FROM doc_index').all());
+      expect(rawDump).not.toContain('PARTY');
+
+      // Active mark N100MA: deduplicated to 2 rows (REL with latest processingDate 2026-12-20, BOS with 2026-12-19).
+      const active = await service.getRegistrationStatus('N100MA', ctx);
+      expect(active.recordType).toBe('active');
+      expect(active.recentDocuments).toEqual([
+        {
+          documentType: { code: 'REL', label: 'Lien Release' },
+          receivedDate: '2026-12-18',
+          processingDate: '2026-12-20',
+        },
+        {
+          documentId: 'ARE018331449',
+          documentType: { code: 'BOS', label: 'Evidence of Ownership' },
+          receivedDate: '2026-12-18',
+          processingDate: '2026-12-19',
+        },
+      ]);
+
+      // N200NA (used as SERIAL-ID on 404DR's row) must NOT receive 404DR's document — gets empty array [].
+      const noDocs = await service.getRegistrationStatus('N200NA', ctx);
+      expect(noDocs.recentDocuments).toEqual([]);
+
+      // Deregistered mark N404DR: blank processing_date omitted.
+      const dereg = await service.getRegistrationStatus('N404DR', ctx);
+      expect(dereg.recordType).toBe('deregistered');
+      expect(dereg.recentDocuments).toEqual([
+        {
+          documentId: 'DOC-DEREG',
+          documentType: { code: 'REP', label: 'Repossession' },
+          receivedDate: '2026-12-10',
+        },
+      ]);
+
+      // Reserved mark N777RZ.
+      const reserved = await service.getRegistrationStatus('N777RZ', ctx);
+      expect(reserved.recordType).toBe('reserved');
+      expect(reserved.recentDocuments).toEqual([
+        {
+          documentId: 'DOC-RSV',
+          documentType: { code: 'S/A', label: 'Security Conveyance' },
+          receivedDate: '2026-12-12',
+          processingDate: '2026-12-13',
+        },
+      ]);
+
+      // Unknown mark N888UN: blank DRDATE omitted, unknown DOC-TYPE kept without label.
+      const unknown = await service.getRegistrationStatus('N888UN', ctx);
+      expect(unknown.recordType).toBe('unknown');
+      expect(unknown.recentDocuments).toEqual([
+        {
+          documentType: { code: 'ZZZ' },
+          processingDate: '2026-12-11',
+        },
+      ]);
+
+      // Older-release rebuild simulation: advances registry_generation without touching registry_doc_index.
+      handle.exec(`
+        UPDATE mirror_sync_lease SET generation = generation + 1;
+        UPDATE registry_generation SET owner = 'older-release', generation = generation + 1;
+      `);
+      expect(await service.getRegistrationStatus('N100MA', ctx)).not.toHaveProperty(
+        'recentDocuments',
+      );
+
+      // Refresh with an archive lacking DOCINDEX.txt wipes doc_index and omits recentDocuments.
+      await mirror.runSync({ mode: 'refresh' });
+      expect(handle.prepare<{ n: number }>('SELECT COUNT(*) AS n FROM doc_index').get()?.n).toBe(0);
+      expect(await service.getRegistrationStatus('N100MA', ctx)).not.toHaveProperty(
+        'recentDocuments',
+      );
+    } finally {
+      fetch.mockRestore();
+      await Promise.all([mirror.close(), service.mirrorInstance.close()]);
+    }
+  });
+});

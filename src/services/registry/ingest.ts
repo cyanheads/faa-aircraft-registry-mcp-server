@@ -48,10 +48,12 @@ import {
   AIRCRAFT_REF_TABLE,
   addCancellationSearchIndexes,
   DEREG_TABLE,
+  DOC_INDEX_TABLE,
   dropCancellationSearchIndexes,
   ENGINE_REF_TABLE,
   REGISTRATION_TABLE,
   REGISTRY_CLASSIFICATION_TABLE,
+  REGISTRY_DOC_INDEX_TABLE,
   REGISTRY_GENERATION_TABLE,
   RESERVED_TABLE,
 } from './schema.js';
@@ -207,6 +209,8 @@ function wipeTables(
       ENGINE_REF_TABLE,
       DEREG_TABLE,
       RESERVED_TABLE,
+      DOC_INDEX_TABLE,
+      REGISTRY_DOC_INDEX_TABLE,
     ]) {
       handle.exec(`DELETE FROM ${table};`);
     }
@@ -367,6 +371,8 @@ async function ingestReserved(
     const nRaw = cleanField(pick(row, 'N-NUMBER', 'N NUMBER'));
     if (nRaw === undefined) return;
     const nNumber = normalizeNNumber(nRaw);
+    const nNumChgRaw = cleanField(pick(row, 'N-NUM-CHG', 'N NUM CHG', 'N-NUMBER-FOR-CHANGE'));
+    const nNumberForChange = nNumChgRaw ? (cleanField(normalizeNNumber(nNumChgRaw)) ?? null) : null;
     insert.run(
       nNumber,
       cleanField(pick(row, 'REGISTRANT', 'NAME')) ?? null,
@@ -379,9 +385,63 @@ async function ingestReserved(
       parseFaaDate(pick(row, 'RSV DATE', 'RSV-DATE', 'RESERVE DATE')) ?? null,
       parseFaaDate(pick(row, 'EXP DATE', 'EXP-DATE', 'EXPIRATION DATE')) ?? null,
       parseFaaDate(pick(row, 'PURGE DATE', 'PURGE-DATE')) ?? null,
-      cleanField(pick(row, 'N-NUM-CHG', 'N NUM CHG', 'N-NUMBER-FOR-CHANGE')) ?? null,
+      nNumberForChange,
     );
     count++;
+  });
+  return count;
+}
+
+/**
+ * Parse optional DOCINDEX.txt Type 1 (aircraft) rows into `doc_index` and stamp
+ * `registry_doc_index` for this generation. Uses `COLLATERAL` as the N-number
+ * (never `SERIAL-ID`), ignores `PARTY`, and deduplicates on
+ * `(n_number, doc_id, received_date, doc_type_code)` keeping the latest non-null
+ * `processing_date`. Returns `undefined` when the archive omits DOCINDEX.txt.
+ */
+async function ingestDocIndex(
+  handle: SqliteHandle,
+  writeBatch: WriteBatch,
+  lease: SyncLease,
+  content: Buffer | undefined,
+): Promise<number | undefined> {
+  if (!content) return undefined;
+  const insert = handle.prepare(
+    `INSERT INTO ${DOC_INDEX_TABLE}
+       (n_number, doc_id, received_date, processing_date, doc_type_code)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(n_number, doc_id, received_date, doc_type_code) DO UPDATE SET
+       processing_date = CASE
+         WHEN excluded.processing_date IS NOT NULL
+           AND (doc_index.processing_date IS NULL OR excluded.processing_date > doc_index.processing_date)
+         THEN excluded.processing_date
+         ELSE doc_index.processing_date
+       END`,
+  );
+  let count = 0;
+  await ingestBatched(writeBatch, parseCsv(content), (row) => {
+    if (cleanField(pick(row, 'TYPE-COLLATERAL', 'TYPE COLLATERAL')) !== '1') return;
+    const collateralRaw = cleanField(pick(row, 'COLLATERAL'));
+    if (!collateralRaw) return;
+    const nNumber = cleanField(normalizeNNumber(collateralRaw));
+    if (!nNumber) return;
+    insert.run(
+      nNumber,
+      cleanField(pick(row, 'DOC-ID', 'DOC ID')) ?? '',
+      parseFaaDate(pick(row, 'DRDATE', 'DOC-RECEIVED-DATE', 'RECEIVED-DATE', 'RECEIVED DATE')) ??
+        '',
+      parseFaaDate(pick(row, 'PROCESSING-DATE', 'PROCESSING DATE')) ?? null,
+      cleanField(pick(row, 'DOC-TYPE', 'DOC TYPE')) ?? '',
+    );
+    count++;
+  });
+  await writeBatch(() => {
+    handle
+      .prepare(`
+        INSERT INTO ${REGISTRY_DOC_INDEX_TABLE} (id, generation) VALUES (1, ?)
+        ON CONFLICT(id) DO UPDATE SET generation = excluded.generation
+      `)
+      .run(lease.generation);
   });
   return count;
 }
@@ -438,8 +498,15 @@ function masterRowToRecord(
     eng_mfr_mdl_code: engMfrMdlCode ?? null,
     make: aircraftRef?.mfr ?? null,
     model: aircraftRef?.model ?? null,
-    aircraft_type_code: aircraftRef?.aircraftTypeCode ?? null,
-    engine_type_code: engineRef?.engineTypeCode ?? aircraftRef?.engineTypeCode ?? null,
+    aircraft_type_code:
+      cleanField(pick(row, 'TYPE AIRCRAFT', 'TYPE-AIRCRAFT')) ??
+      aircraftRef?.aircraftTypeCode ??
+      null,
+    engine_type_code:
+      cleanField(pick(row, 'TYPE ENGINE', 'TYPE-ENGINE')) ??
+      engineRef?.engineTypeCode ??
+      aircraftRef?.engineTypeCode ??
+      null,
     engine_make: engineRef?.mfr ?? null,
     engine_model: engineRef?.model ?? null,
     year_mfr: parseIntField(pick(row, 'YEAR MFR', 'YEAR-MFR')) ?? null,
@@ -567,6 +634,16 @@ export function createFaaIngester(
       archive.readEntry('RESERVED.txt'),
     );
     logger.info(`Ingested ${reservedCount} reserved rows`);
+
+    const docIndexCount = await ingestDocIndex(
+      handle,
+      writeBatch,
+      lease,
+      archive.readEntry('DOCINDEX.txt'),
+    );
+    if (docIndexCount !== undefined) {
+      logger.info(`Ingested ${docIndexCount} Type 1 DOCINDEX rows`);
+    }
 
     // Stream the MASTER file(s) as registration pages — the split parts if the
     // archive ships them, else the single legacy MASTER.txt (see masterSources).

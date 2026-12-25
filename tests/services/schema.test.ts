@@ -21,6 +21,7 @@ import {
   registrationStoreSpec,
 } from '@/services/registry/schema.js';
 import { markClassificationCurrent, tempDbPath } from '../fixtures/build-fixture-db.js';
+import { explainQueryPlan } from '../helpers/sqlite-plan.js';
 
 /** Table/index names present in `sqlite_master` after a fresh open. */
 async function objectNames(store: ReturnType<typeof sqliteMirrorStore>): Promise<Set<string>> {
@@ -461,7 +462,7 @@ describe('model classification column', () => {
     try {
       const again = await reopened.raw();
       expect(again.prepare('SELECT MAX(version) AS v FROM schema_version').get()).toEqual({
-        v: 6,
+        v: 7,
       });
       expect(again.prepare('SELECT code, model_redacted FROM aircraft_ref').all()).toEqual([
         { code: '3270002', model_redacted: 0 },
@@ -487,17 +488,13 @@ describe('cancellation-search indexes', () => {
   const version = (handle: SqliteHandle) =>
     handle.prepare<{ v: number }>('SELECT MAX(version) AS v FROM schema_version').get()?.v;
   const plan = (handle: SqliteHandle, sql: string, ...params: string[]) =>
-    handle
-      .prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
-      .all(...params)
-      .map(({ detail }) => detail)
-      .join('\n');
+    explainQueryPlan(handle.prepare.bind(handle), sql, params);
 
   it('creates every cancellation-search index on a database that never existed', async () => {
     const store = sqliteMirrorStore(registrationStoreSpec(tempDbPath()));
     try {
       const handle = await store.raw();
-      expect(version(handle)).toBe(6);
+      expect(version(handle)).toBe(7);
       expect(indexNames(handle)).toEqual(expect.arrayContaining(cancellationIndexes));
     } finally {
       await store.close();
@@ -524,7 +521,7 @@ describe('cancellation-search indexes', () => {
     const upgraded = sqliteMirrorStore(spec);
     try {
       const handle = await upgraded.raw();
-      expect(version(handle)).toBe(6);
+      expect(version(handle)).toBe(7);
       expect(indexNames(handle)).toEqual(expect.arrayContaining(cancellationIndexes));
       const serial =
         'SELECT n_number FROM dereg WHERE serial_number = ? COLLATE NOCASE ORDER BY rowid';
@@ -540,6 +537,108 @@ describe('cancellation-search indexes', () => {
           '2020-01-01',
         ),
       ).toContain('idx_dereg_cancel_date');
+    } finally {
+      await upgraded.close();
+    }
+  });
+});
+
+describe('version 7 migration — doc_index, pending change, kit_mfr, and status_code indexes', () => {
+  const objectNamesFromHandle = (handle: SqliteHandle) =>
+    new Set(
+      handle
+        .prepare<{ name: string }>(
+          `SELECT name FROM sqlite_master WHERE type IN ('table', 'index')`,
+        )
+        .all()
+        .map(({ name }) => name),
+    );
+  const version = (handle: SqliteHandle) =>
+    handle.prepare<{ v: number }>('SELECT MAX(version) AS v FROM schema_version').get()?.v;
+
+  it('creates doc_index, registry_doc_index, and the v7/status_code indexes on a fresh store', async () => {
+    const store = sqliteMirrorStore(registrationStoreSpec(tempDbPath()));
+    try {
+      const handle = await store.raw();
+      expect(version(handle)).toBe(7);
+      const names = objectNamesFromHandle(handle);
+      for (const expected of [
+        'doc_index',
+        'idx_doc_index_n_number',
+        'registry_doc_index',
+        'idx_reserved_n_number_for_change',
+        'idx_registration_kit_mfr_nocase',
+        'registration_status_code_idx',
+      ]) {
+        expect(names, expected).toContain(expected);
+      }
+      const columns = handle
+        .prepare<{ name: string }>(`SELECT name FROM pragma_table_info('doc_index')`)
+        .all()
+        .map(({ name }) => name);
+      expect(columns).toEqual([
+        'n_number',
+        'doc_id',
+        'received_date',
+        'processing_date',
+        'doc_type_code',
+      ]);
+      expect(columns).not.toContain('party');
+    } finally {
+      await store.close();
+    }
+  });
+
+  it('upgrades a version 6 store in place without losing rows and uses the new lookup indexes', async () => {
+    const spec = registrationStoreSpec(tempDbPath());
+    const v6 = sqliteMirrorStore({
+      ...spec,
+      version: 6,
+      indexes: (spec.indexes ?? []).filter(({ columns }) => !columns.includes('status_code')),
+      migrations: spec.migrations?.filter((migration) => migration.version <= 6) ?? [],
+    });
+    const before = await v6.raw();
+    before.exec(`
+      INSERT INTO registration (n_number, status_code, kit_mfr) VALUES ('1WB', 'V', 'VANS AIRCRAFT');
+      INSERT INTO reserved (n_number, type_reservation_code, reserve_date, n_number_for_change)
+        VALUES ('100FZ', 'NC', '2026-12-03', '1WB');
+    `);
+    expect(version(before)).toBe(6);
+    await v6.close();
+
+    const upgraded = sqliteMirrorStore(spec);
+    try {
+      const handle = await upgraded.raw();
+      expect(version(handle)).toBe(7);
+      expect(handle.prepare('SELECT n_number, n_number_for_change FROM reserved').all()).toEqual([
+        { n_number: '100FZ', n_number_for_change: '1WB' },
+      ]);
+      expect(handle.prepare('SELECT * FROM registry_doc_index').all()).toEqual([]);
+      const prepare = handle.prepare.bind(handle);
+      expect(
+        explainQueryPlan(
+          prepare,
+          'SELECT n_number FROM reserved WHERE n_number_for_change = ? ORDER BY reserve_date DESC, rowid LIMIT 1',
+          ['1WB'],
+        ),
+      ).toContain('idx_reserved_n_number_for_change');
+      expect(
+        explainQueryPlan(
+          prepare,
+          'SELECT n_number FROM registration WHERE kit_mfr = ? COLLATE NOCASE',
+          ['vans aircraft'],
+        ),
+      ).toContain('idx_registration_kit_mfr_nocase');
+      expect(
+        explainQueryPlan(prepare, 'SELECT n_number FROM registration WHERE status_code = ?', ['7']),
+      ).toContain('registration_status_code_idx');
+      expect(
+        explainQueryPlan(
+          prepare,
+          'SELECT doc_id FROM doc_index WHERE n_number = ? ORDER BY received_date DESC',
+          ['100MA'],
+        ),
+      ).toContain('idx_doc_index_n_number');
     } finally {
       await upgraded.close();
     }

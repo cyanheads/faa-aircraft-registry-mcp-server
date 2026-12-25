@@ -33,6 +33,28 @@ export interface OwnerDetail {
   zip?: string;
 }
 
+/** A reservation referencing this active mark as the source of a pending N-number change. */
+export interface PendingNNumberChange {
+  /** Reserved replacement N-number in conventional display form with the leading `N` (e.g. `N100FZ`). */
+  nNumber: string;
+  /** Date the reservation was made, YYYY-MM-DD. */
+  reserveDate?: string;
+  /** Reservation type (NC, NN, CN, or CE — CE means the change expired). */
+  typeReservation?: CodedValue;
+}
+
+/** One recently filed aircraft ownership or lien document from DOCINDEX.txt. */
+export interface RecentDocumentRecord {
+  /** FAA document ID, omitted when blank on the filing. */
+  documentId?: string;
+  /** Document type (BOS, S/A, REL, DIS, CSC, CRT, REP) as code + label. */
+  documentType?: CodedValue;
+  /** Date the filing was processed, YYYY-MM-DD. */
+  processingDate?: string;
+  /** Date the filing was received by the FAA, YYYY-MM-DD. */
+  receivedDate?: string;
+}
+
 /** A full active-registration record (MASTER, pre-joined with ACFTREF/ENGINE). */
 export interface RegistrationRecord {
   aircraftType?: CodedValue;
@@ -70,6 +92,8 @@ export interface RegistrationRecord {
   owner?: OwnerDetail;
   /** True when owner PII was withheld from this payload by the redaction gate. */
   ownerRedacted: boolean;
+  /** Pending N-number change reservation pointing at this active mark, if any. */
+  pendingNNumberChange?: PendingNNumberChange;
   region?: CodedValue;
   serialNumber?: string;
   /** Registrant state/territory abbreviation — returned in both redaction modes. */
@@ -107,6 +131,8 @@ export interface RegistrationSummary {
   certIssueDate?: string;
   engineManufacturerModelCode?: string;
   expirationDate?: string;
+  kitManufacturer?: string;
+  kitModel?: string;
   make?: string;
   manufacturerModelCode?: string;
   model?: string;
@@ -161,6 +187,11 @@ export interface CancellationSummary extends CancellationRecord {
 export type RegistrationStatusResult = {
   /** All cancellations for this N-number, newest first and undated last. */
   cancellations?: CancellationRecord[];
+  /**
+   * Recently filed aircraft ownership/lien documents from DOCINDEX.txt, newest first.
+   * Present (including `[]`) only when DOCINDEX.txt was loaded for the served generation.
+   */
+  recentDocuments?: RecentDocumentRecord[];
 } & (
   | {
       recordType: 'active';
@@ -171,6 +202,7 @@ export type RegistrationStatusResult = {
       certIssueDate?: string;
       expirationDate?: string;
       airworthinessDate?: string;
+      pendingNNumberChange?: PendingNNumberChange;
     }
   | (Omit<CancellationRecord, 'airworthinessClass' | 'airworthinessDate' | 'certIssueDate'> & {
       recordType: 'deregistered';
@@ -196,11 +228,65 @@ export type RegistrationStatusResult = {
     }
 );
 
+/** Dimensions supported by `groupBy` on `faa_search_registrations`. */
+export const REGISTRATION_GROUP_BY_DIMENSIONS = [
+  'state',
+  'status',
+  'aircraftType',
+  'airworthinessClass',
+  'yearManufactured',
+  'manufacturerModelCode',
+  'engineManufacturerModelCode',
+] as const;
+
+export type RegistrationGroupByDimension = (typeof REGISTRATION_GROUP_BY_DIMENSIONS)[number];
+
+/** Dimensions supported by `groupBy` on `faa_search_cancellations`. */
+export const CANCELLATION_GROUP_BY_DIMENSIONS = [
+  'exportCountry',
+  'cancelYear',
+  'status',
+  'airworthinessClass',
+  'yearManufactured',
+  'manufacturerModelCode',
+] as const;
+
+export type CancellationGroupByDimension = (typeof CANCELLATION_GROUP_BY_DIMENSIONS)[number];
+
+/** One grouped count bucket from a grouped registration search. */
+export interface RegistrationGroup {
+  aircraftType?: CodedValue;
+  airworthinessClass?: CodedValue;
+  count: number;
+  engineManufacturerModelCode?: string;
+  make?: string;
+  manufacturerModelCode?: string;
+  model?: string;
+  state?: string;
+  status?: CodedValue;
+  yearManufactured?: number;
+}
+
+/** One grouped count bucket from a grouped cancellation search. */
+export interface CancellationGroup {
+  airworthinessClass?: CodedValue;
+  cancelYear?: number;
+  count: number;
+  exportCountry?: string;
+  make?: string;
+  manufacturerModelCode?: string;
+  model?: string;
+  status?: CodedValue;
+  yearManufactured?: number;
+}
+
 /** Search filters for {@link RegistryService.searchRegistrations}. */
 export interface RegistrationSearchFilters {
   aircraftType?: string;
   airworthinessClass?: string;
   engineManufacturerModelCode?: string;
+  groupBy?: readonly RegistrationGroupByDimension[];
+  kitManufacturer?: string;
   limit: number;
   makeModel?: string;
   manufacturerModelCode?: string;
@@ -210,6 +296,7 @@ export interface RegistrationSearchFilters {
   ownerName?: string;
   serialNumber?: string;
   state?: string;
+  status?: string;
   /** Latest year manufactured, inclusive. A blank (NULL or 0) year never matches. */
   yearManufacturedMax?: number;
   /** Earliest year manufactured, inclusive. A blank (NULL or 0) year never matches. */
@@ -237,6 +324,7 @@ export interface CancellationSearchFilters {
   cancelDateTo?: string;
   /** Case-insensitive prefix of the FAA's export-country spelling. */
   exportCountry?: string;
+  groupBy?: readonly CancellationGroupByDimension[];
   limit: number;
   /** Five characters (manufacturer + model) match every series; 6–7 match one code exactly. */
   manufacturerModelCode?: string;
@@ -244,6 +332,20 @@ export interface CancellationSearchFilters {
   offset: number;
   /** Exact serial number, trimmed and matched case-insensitively. */
   serialNumber?: string;
+}
+
+/** Stored-country miss diagnostics when an exportCountry search matches nothing. */
+export interface ExportCountryMiss {
+  /** The trimmed, typographically folded exportCountry value that matched no stored prefix. */
+  input: string;
+  /** Up to 5 stored FAA export_country spellings sharing a distinctive word, ranked by overlap then alphabetically. */
+  suggestions: string[];
+}
+
+/** A cancellation search page with optional exportCountry miss diagnostics. */
+export interface CancellationSearchPage extends SearchPage<CancellationSummary> {
+  /** Present only when totalCount is 0 and no stored export_country starts with the searched prefix. */
+  exportCountryMiss?: ExportCountryMiss;
 }
 
 /** A result page that discloses truncation and the total against the requested cap. */
@@ -254,6 +356,21 @@ export interface SearchPage<T> {
   /** Total matches for the filters, across all pages (before limit/offset). */
   totalCount: number;
   /** True when rows remain beyond this page — i.e. `offset + items.length < totalCount`. */
+  truncated: boolean;
+}
+
+/** A paged grouped-count result carrying both matching-record total and distinct-group count. */
+export interface GroupedSearchPage<T> {
+  /** The limit applied to groups. */
+  cap: number;
+  /** Present only on grouped cancellation searches when totalCount is 0 and exportCountry matched no stored prefix. */
+  exportCountryMiss?: ExportCountryMiss;
+  /** Total distinct groups across all pages (before limit/offset). */
+  groupCount: number;
+  items: T[];
+  /** Total matching records across all groups (before limit/offset). */
+  totalCount: number;
+  /** True when groups remain beyond this page — i.e. `offset + items.length < groupCount`. */
   truncated: boolean;
 }
 
