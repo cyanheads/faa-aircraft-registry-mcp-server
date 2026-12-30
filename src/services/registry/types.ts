@@ -8,6 +8,7 @@
  */
 
 import type { SqlValue } from '@cyanheads/mcp-ts-core/mirror';
+import type { AviationEvent } from '@/services/ntsb/aviation-cases.js';
 
 /** A coded field surfaced as both its raw code and decoded label. */
 export interface CodedValue {
@@ -183,10 +184,29 @@ export interface CancellationSummary extends CancellationRecord {
   yearManufactured?: number;
 }
 
+/** One FAA operator certificate listing for this mark, independent of registry status. */
+export interface Part135Listing {
+  certificateDesignator: string;
+  cfrPart: string;
+  districtOffice?: string;
+  holderName?: string;
+  listedModel?: string;
+  listedSerialNumber?: string;
+  qualifier?: string;
+}
+
 /** Discriminated registration-status resolution across all three status files. */
 export type RegistrationStatusResult = {
+  /** Available only on a requested, successful NTSB search. */
+  accidents?: AviationEvent[];
+  /** Merged into snapshot notices at the tool boundary. */
+  ntsbNotice?: string;
   /** All cancellations for this N-number, newest first and undated last. */
   cancellations?: CancellationRecord[];
+  /** Weekly workbook Last-Modified date, independent of the registry source date. */
+  part135ListAsOf?: string;
+  /** An empty array requires a complete workbook for this generation. */
+  part135Listings?: Part135Listing[];
   /**
    * Recently filed aircraft ownership/lien documents from DOCINDEX.txt, newest first.
    * Present (including `[]`) only when DOCINDEX.txt was loaded for the served generation.

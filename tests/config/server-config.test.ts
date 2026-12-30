@@ -100,6 +100,25 @@ describe('path and URL fields under env normalization', () => {
   });
 });
 
+describe('NTSB_API_KEY', () => {
+  it.each([undefined, '', '   ', unsubstituted('NTSB_API_KEY')])(
+    'treats %j as unconfigured',
+    (value) => {
+      // Complete the framework's once-per-process .env load before simulating absence.
+      vi.stubEnv('NTSB_API_KEY', '');
+      getServerConfig();
+      resetServerConfig();
+      vi.stubEnv('NTSB_API_KEY', value);
+      expect(getServerConfig().ntsbApiKey === undefined).toBe(true);
+    },
+  );
+
+  it('trims the subscription key', () => {
+    vi.stubEnv('NTSB_API_KEY', ' operator-key ');
+    expect(getServerConfig().ntsbApiKey === 'operator-key').toBe(true);
+  });
+});
+
 describe('FAA_CLAMP_LIMITS', () => {
   it.each([undefined, '', '   ', unsubstituted('FAA_CLAMP_LIMITS'), 'true'])(
     'enables clamping for %j',

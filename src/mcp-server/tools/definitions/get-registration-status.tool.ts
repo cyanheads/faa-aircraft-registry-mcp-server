@@ -53,10 +53,16 @@ const recentDocumentSchema = z
 export const getRegistrationStatusTool = tool('faa_get_registration_status', {
   title: 'faa-aircraft-registry-mcp-server: get registration status',
   description:
-    'Resolve which FAA file holds a US civil aircraft N-number — active (in the active registry file, MASTER), reserved, deregistered, or unknown. Being in the active registry file does not guarantee a valid registration: check status for valid, pending, expired, sold, or revoked states. Includes airworthiness status, any pending N-number change, cancellation history, and recently filed ownership/lien documents (when indexed). A reassigned number can have cancellations for different aircraft. Accepts "N12345", "N-12345" or "12345".',
-  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    'Resolve which FAA file holds a US civil aircraft N-number — active (in the active registry file, MASTER), reserved, deregistered, or unknown. Being in the active registry file does not guarantee a valid registration: check status for valid, pending, expired, sold, or revoked states. Includes airworthiness status, any pending N-number change, cancellation history, and, when indexed, recently filed ownership/lien documents and weekly Part 135 charter listings. Reassigned numbers can refer to different aircraft. Accepts "N12345", "N-12345" or "12345". Set includeAccidents to true to send the normalized mark to NTSB for a live accident and incident lookup.',
+  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
+    includeAccidents: z
+      .boolean()
+      .optional()
+      .describe(
+        'Send the normalized N-number to NTSB for accidents and incidents. Off by default. Requires an operator-configured NTSB_API_KEY.',
+      ),
     nNumber: z
       .string()
       .min(1)
@@ -148,6 +154,90 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
       .string()
       .optional()
       .describe('The N-number this reservation changes to/from (reserved records).'),
+    accidents: z
+      .array(
+        z
+          .object({
+            ntsbNumber: z.string().optional().describe('NTSB case identifier.'),
+            eventType: z
+              .string()
+              .optional()
+              .describe('NTSB event type, including Accident or Incident.'),
+            eventDate: z.string().optional().describe('NTSB event date, YYYY-MM-DD.'),
+            city: z.string().optional().describe('Event city.'),
+            state: z.string().optional().describe('Event state or region.'),
+            highestInjury: z
+              .string()
+              .optional()
+              .describe('Highest injury level across the case, including any other aircraft.'),
+            make: z
+              .string()
+              .optional()
+              .describe('Reported aircraft make, subject to builder redaction.'),
+            model: z
+              .string()
+              .optional()
+              .describe('Reported aircraft model, subject to builder redaction.'),
+            damage: z.string().optional().describe('Damage level for this aircraft.'),
+            probableCause: z
+              .string()
+              .optional()
+              .describe('NTSB probable cause associated with this aircraft.'),
+            airframe: z
+              .enum(['current', 'earlier', 'unknown'])
+              .describe(
+                'Serial match to the current MASTER entry or an earlier cancellation. Unknown when missing, unmatched or ambiguous.',
+              ),
+          })
+          .describe('One NTSB event under this registration mark.'),
+      )
+      .optional()
+      .describe(
+        'Live NTSB accidents and incidents by mark. Empty means none listed. Omitted when not requested or unavailable.',
+      ),
+    part135ListAsOf: z.iso
+      .date()
+      .optional()
+      .describe('FAA Part 135 workbook Last-Modified date, independent of the registry date.'),
+    part135Listings: z
+      .array(
+        z
+          .object({
+            certificateDesignator: z
+              .string()
+              .describe('FAA operator certificate designator (DSGN).'),
+            cfrPart: z
+              .string()
+              .describe('Operating rules as listed, including dual 121/135 entries.'),
+            districtOffice: z
+              .string()
+              .optional()
+              .describe('Certificate-holding district office (CHDO).'),
+            holderName: z
+              .string()
+              .optional()
+              .describe('Certificate holder, omitted under owner redaction.'),
+            listedModel: z
+              .string()
+              .optional()
+              .describe('Listed aircraft M/M/S, subject to builder redaction.'),
+            listedSerialNumber: z
+              .string()
+              .optional()
+              .describe(
+                'Serial as listed. Compare with the registration before identifying the aircraft.',
+              ),
+            qualifier: z
+              .string()
+              .optional()
+              .describe('Registration qualifier such as Exclusive Use.'),
+          })
+          .describe('One FAA Part 135 certificate listing for this mark.'),
+      )
+      .optional()
+      .describe(
+        'Weekly FAA Part 135 listings by mark. Omitted when unavailable. An empty list cannot establish illegal charter. Check with the local Flight Standards District Office.',
+      ),
     recentDocuments: z
       .array(recentDocumentSchema)
       .optional()
@@ -156,7 +246,12 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
       ),
   }),
 
-  enrichment: snapshotEnrichment,
+  enrichment: {
+    ...snapshotEnrichment,
+    notice: snapshotEnrichment.notice.describe(
+      'FAA snapshot freshness, registration status, Part 135 coverage and NTSB availability or coverage guidance.',
+    ),
+  },
 
   errors: [
     mirrorLoadingError,
@@ -174,14 +269,23 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
   async handler(input, ctx) {
     const service = getRegistryService();
     let dataAsOf: string | undefined;
-    const result = await service.getRegistrationStatus(input.nNumber, ctx, (snapshot) => {
-      dataAsOf = snapshot.dataAsOf;
-    });
+    const { ntsbNotice, ...result } = await service.getRegistrationStatus(
+      input.nNumber,
+      ctx,
+      (snapshot) => {
+        dataAsOf = snapshot.dataAsOf;
+      },
+      input.includeAccidents,
+    );
     // The service returns a discriminated union; flatten to the object output.
     const statusNotice =
       result.recordType === 'active' ? nonValidStatusNotice(result.status?.code) : undefined;
-    enrichSnapshot(ctx, dataAsOf, statusNotice);
-    return { ...result };
+    const charterNotice =
+      result.part135Listings?.length === 0
+        ? 'Absence from the FAA Part 135 list cannot establish illegal charter. Check with the local Flight Standards District Office.'
+        : undefined;
+    enrichSnapshot(ctx, dataAsOf, statusNotice, charterNotice, ntsbNotice);
+    return result;
   },
 
   format: (r) => {
@@ -252,6 +356,25 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
         push(renderCoded('Status recorded at cancellation', row.status));
       }
     }
+    if (r.part135ListAsOf)
+      push(`**Part 135 list as of:** ${escapeMarkdownInline(r.part135ListAsOf)}`);
+    if (r.part135Listings !== undefined) {
+      if (!r.part135Listings.length) push('No FAA Part 135 listings for this N-number.');
+      for (const row of r.part135Listings) {
+        lines.push(
+          '',
+          `### Part 135 certificate ${escapeMarkdownInline(row.certificateDesignator)}`,
+        );
+        push(`**CFR part:** ${escapeMarkdownInline(row.cfrPart)}`);
+        if (row.districtOffice)
+          push(`**District office:** ${escapeMarkdownInline(row.districtOffice)}`);
+        if (row.holderName) push(`**Certificate holder:** ${escapeMarkdownInline(row.holderName)}`);
+        if (row.listedModel) push(`**Listed model:** ${escapeMarkdownInline(row.listedModel)}`);
+        if (row.listedSerialNumber)
+          push(`**Listed serial number:** ${escapeMarkdownInline(row.listedSerialNumber)}`);
+        if (row.qualifier) push(`**Qualifier:** ${escapeMarkdownInline(row.qualifier)}`);
+      }
+    }
     if (r.recentDocuments !== undefined) {
       lines.push('', '### Recently filed documents (DOCINDEX rolling ~1-month window)');
       if (r.recentDocuments.length === 0) {
@@ -267,6 +390,26 @@ export const getRegistrationStatusTool = tool('faa_get_registration_status', {
           if (doc.processingDate)
             push(`**Processed:** ${escapeMarkdownInline(doc.processingDate)}`);
         }
+      }
+    }
+    if (r.accidents !== undefined) {
+      lines.push('', '### NTSB accidents and incidents');
+      if (!r.accidents.length) push('No NTSB events listed under this mark.');
+      for (const [index, event] of r.accidents.entries()) {
+        lines.push('', `#### Event ${index + 1}`);
+        if (event.ntsbNumber) push(`**NTSB number:** ${escapeMarkdownInline(event.ntsbNumber)}`);
+        if (event.eventType) push(`**Event type:** ${escapeMarkdownInline(event.eventType)}`);
+        if (event.eventDate) push(`**Event date:** ${escapeMarkdownInline(event.eventDate)}`);
+        if (event.city) push(`**City:** ${escapeMarkdownInline(event.city)}`);
+        if (event.state) push(`**State or region:** ${escapeMarkdownInline(event.state)}`);
+        if (event.highestInjury)
+          push(`**Highest injury in case:** ${escapeMarkdownInline(event.highestInjury)}`);
+        push(`**Airframe:** ${event.airframe}`);
+        if (event.make) push(`**Make:** ${escapeMarkdownInline(event.make)}`);
+        if (event.model) push(`**Model:** ${escapeMarkdownInline(event.model)}`);
+        if (event.damage) push(`**Damage:** ${escapeMarkdownInline(event.damage)}`);
+        if (event.probableCause)
+          push(`**Probable cause:** ${escapeMarkdownInline(event.probableCause)}`);
       }
     }
     return [{ type: 'text', text: lines.join('\n') }];

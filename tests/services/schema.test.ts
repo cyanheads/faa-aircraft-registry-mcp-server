@@ -462,7 +462,7 @@ describe('model classification column', () => {
     try {
       const again = await reopened.raw();
       expect(again.prepare('SELECT MAX(version) AS v FROM schema_version').get()).toEqual({
-        v: 7,
+        v: 8,
       });
       expect(again.prepare('SELECT code, model_redacted FROM aircraft_ref').all()).toEqual([
         { code: '3270002', model_redacted: 0 },
@@ -494,7 +494,7 @@ describe('cancellation-search indexes', () => {
     const store = sqliteMirrorStore(registrationStoreSpec(tempDbPath()));
     try {
       const handle = await store.raw();
-      expect(version(handle)).toBe(7);
+      expect(version(handle)).toBe(8);
       expect(indexNames(handle)).toEqual(expect.arrayContaining(cancellationIndexes));
     } finally {
       await store.close();
@@ -521,7 +521,7 @@ describe('cancellation-search indexes', () => {
     const upgraded = sqliteMirrorStore(spec);
     try {
       const handle = await upgraded.raw();
-      expect(version(handle)).toBe(7);
+      expect(version(handle)).toBe(8);
       expect(indexNames(handle)).toEqual(expect.arrayContaining(cancellationIndexes));
       const serial =
         'SELECT n_number FROM dereg WHERE serial_number = ? COLLATE NOCASE ORDER BY rowid';
@@ -560,7 +560,7 @@ describe('version 7 migration — doc_index, pending change, kit_mfr, and status
     const store = sqliteMirrorStore(registrationStoreSpec(tempDbPath()));
     try {
       const handle = await store.raw();
-      expect(version(handle)).toBe(7);
+      expect(version(handle)).toBe(8);
       const names = objectNamesFromHandle(handle);
       for (const expected of [
         'doc_index',
@@ -609,7 +609,7 @@ describe('version 7 migration — doc_index, pending change, kit_mfr, and status
     const upgraded = sqliteMirrorStore(spec);
     try {
       const handle = await upgraded.raw();
-      expect(version(handle)).toBe(7);
+      expect(version(handle)).toBe(8);
       expect(handle.prepare('SELECT n_number, n_number_for_change FROM reserved').all()).toEqual([
         { n_number: '100FZ', n_number_for_change: '1WB' },
       ]);

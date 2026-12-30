@@ -6,7 +6,7 @@ registrations by owner, type, status, kit manufacturer, or state; search or grou
 by serial, model code, export country, or date; search aircraft and engine reference tables;
 and resolve active-file, deregistered, and reserved status with recent ownership/lien filings —
 all from the FAA's public-domain Releasable Aircraft Database, indexed on disk as SQLite + FTS5.
-Keyless, no runtime API.
+FAA queries work offline. The mirror can also hold weekly Part 135 listings. An optional live NTSB lookup adds accidents and incidents for a mark.
 
 ---
 
@@ -22,9 +22,9 @@ Keyless, no runtime API.
 | `faa_search_aircraft_types` | Search the aircraft reference table by manufacturer/model name, category, or aircraft type to discover manufacturer-model codes and browse specs. Fills the discovery gap before `faa_get_aircraft_type`. | `query?`, `aircraftType?`, `category?`, `limit?`, `offset?` | `readOnlyHint: true`, `openWorldHint: false` |
 | `faa_get_aircraft_type` | Decode a 6–7-character manufacturer/model/series code to aircraft specs — make, model, category, aircraft type, engine type, engine count, seats, weight class, cruise speed, type-certificate data. | `code` (6–7-char alphanumeric) | `readOnlyHint: true`, `openWorldHint: false` |
 | `faa_search_engine_types` | Search the engine reference table (`ENGINE.txt`) by required model substring and optional manufacturer prefix (sliced to 10 characters), stripping spaces/punctuation and folding `O` to `0` on both sides, to discover five-digit engine codes, rated horsepower/thrust, and active US registration counts ordered by `activeRegistrations DESC, code ASC`. | `model`, `make?`, `limit?`, `offset?` | `readOnlyHint: true`, `openWorldHint: false` |
-| `faa_get_registration_status` | Resolve which FAA file holds a mark in MASTER → RESERVED → DEREG order (`recordType`), with non-valid status notices and `pendingNNumberChange` on active records, available cancellation history, and optional `recentDocuments` (rolling ~1-month `DOCINDEX.txt` window across all four `recordType`s). A cancellation's status describes its historical row. | `nNumber` (string, "N12345", "N-12345" or "12345") | `readOnlyHint: true`, `openWorldHint: false` |
+| `faa_get_registration_status` | Resolve which FAA file holds a mark in MASTER → RESERVED → DEREG order (`recordType`), with non-valid status notices and `pendingNNumberChange` on active records, available cancellation history, and optional `recentDocuments` (rolling ~1-month `DOCINDEX.txt` window across all four `recordType`s). A cancellation's status describes its historical row. Includes indexed Part 135 listings and optional live NTSB events. | `nNumber` (string, "N12345", "N-12345" or "12345"), `includeAccidents?` (boolean) | `readOnlyHint: true`, `openWorldHint: true` |
 
-7 tools. All read-only, deterministic against the local index, `openWorldHint: false` (no live network at runtime).
+All seven tools are read-only. Only the status tool can contact a live source.
 
 ### Tool error contracts
 
@@ -235,10 +235,8 @@ and mostly not bulk-published. The `faa-` name makes the scope obvious.
 
 ## Requirements
 
-- **Read-only.** No writes, no mutations. Every tool is `readOnlyHint: true`,
-  `openWorldHint: false`.
-- **Keyless, offline at runtime.** No API key, no runtime network dependency. All queries hit
-  the local SQLite + FTS5 index.
+- **Read-only.** Every tool sets `readOnlyHint: true`. Only `faa_get_registration_status` sets `openWorldHint: true`.
+- **Offline by default.** All FAA queries hit the local SQLite + FTS5 index. The NTSB lookup requires both a configured server key and `includeAccidents: true`.
 - **N-number normalization.** Accept `N12345`, `N-12345` or `12345`; uppercase, remove whitespace,
   and strip the leading `N` or `N-` before lookup (the registry stores numbers without it, and
   none contains a hyphen). `n-917pj` and `N - 917PJ` resolve like `N917PJ`; a hyphen anywhere else
@@ -300,11 +298,10 @@ and mostly not bulk-published. The `faa-` name makes the scope obvious.
 
 | Service | Wraps | Used By |
 |:--------|:------|:--------|
-| `registry-service` | The on-disk SQLite + FTS5 index built from the FAA Releasable Aircraft Database (`MASTER` or `MASTER-1`…`MASTER-9`, `ACFTREF`, `ENGINE`, `DEREG`, `RESERVED`, and optional `DOCINDEX`). Built via the framework `MirrorService` (`defineMirror` + `sqliteMirrorStore`). Owns query, join, decode, and PII redaction. | All 7 tools, the resource |
+| `registry-service` | The on-disk SQLite + FTS5 index built from the FAA Releasable Aircraft Database (`MASTER` or `MASTER-1`…`MASTER-9`, `ACFTREF`, `ENGINE`, `DEREG`, `RESERVED`, and optional `DOCINDEX`). Built via the framework `MirrorService` (`defineMirror` + `sqliteMirrorStore`). The default rebuild also indexes the weekly Part 135 workbook. Owns query, join, decode, and PII redaction. | All 7 tools, the resource |
+| NTSB Aviation API | Accidents and incidents for the normalized mark, fetched only on request after the FAA read transaction closes. | `faa_get_registration_status` |
 
-This is a **server-as-source** design — the index is the source of truth at runtime, there is
-no upstream API to retry. The framework resilience table (retry/backoff/parse-classification)
-does not apply; the design questions are ingest, indexing, and refresh instead.
+The local mirror remains authoritative for registration. An NTSB outage leaves the FAA result available and adds a notice. The server propagates caller cancellation.
 
 ### Backend choice — MirrorService (SQLite + FTS5)
 
@@ -465,6 +462,7 @@ registration row for fast single-call lookup, with FTS5 over the searchable text
   finishes, so `faa_get_registration_status` returns `recentDocuments` (including `[]`) only when
   `doc_index` was loaded for the served generation and omits the field before refresh or when the
   archive lacked `DOCINDEX.txt`.
+- **`part135_listing` and `registry_part135`** (store v8). The default rebuild reads the [weekly FAA workbook](https://www.faa.gov/about/officeorg/headquartersoffices/avs/faa-certificated-aircraft-operators-legal-part-135-holders). An index on `n_number` preserves multiple certificates per mark. The completed load stamps the lease generation and the workbook’s Last-Modified date when known. A custom registry ZIP skips the workbook so offline rebuilds stay local. Only a matching generation can return listings or an empty array. An unavailable or unusable workbook leaves both fields absent. Holder names follow the owner redaction setting.
 
 Decode tables (status code, type-registrant, type-aircraft, type-engine, region, category,
 builder-cert, airworthiness class, reservation type, weight class, document type) are small static maps in code, applied at
@@ -489,6 +487,7 @@ their value without a label; blank or missing classes omit both fields.
 | `FAA_CLAMP_LIMITS` | No (defaults to `true`) | Clamp search limits above 1,000 with a notice, log, and counter. `false` restores the advertised and enforced maximum. Parse explicitly with `z.stringbool()`. |
 | `FAA_MIRROR_PATH` | No (defaults to `.mirror/faa-registry.db`) | Filesystem path to the SQLite index file. Mount a volume here in production; the Docker image pre-creates the parent dir owned by the runtime user. |
 | `FAA_DATABASE_URL` | No (defaults to the FAA registry ZIP URL) | Source URL for `ReleasableAircraft.zip`, used by `mirror:init` / `mirror:refresh`. Overridable for a private/cached mirror; never read at request time. |
+| `NTSB_API_KEY` | No | Server-side NTSB Aviation API subscription key for live status lookups with `includeAccidents: true`. |
 
 Goes in `src/config/server-config.ts` as its own Zod schema, lazy-parsed via `parseEnvConfig`
 (env-var-named errors). Never merged with core config.
@@ -500,7 +499,7 @@ Goes in `src/config/server-config.ts` as its own Zod schema, lazy-parsed via `pa
 1. **Config + server setup** — `server-config.ts` (the env vars above); `createApp()`
    with `name`/`title` both set to `faa-aircraft-registry-mcp-server` (machine name on every
    surface — never a Title Case display name) and a short `instructions` string noting the
-   offline/keyless nature and the redaction default.
+   offline default, optional NTSB lookup and redaction default.
 2. **`registry-service`** — `defineMirror` + `sqliteMirrorStore` schema; the `sync` ingester
    (download ZIP → parse MASTER parts and reference/status files → pre-join → yield rows); decode maps; the
    N-number normalizer; coordinated output and search redaction. `registry-mirror` binds
@@ -511,7 +510,7 @@ Goes in `src/config/server-config.ts` as its own Zod schema, lazy-parsed via `pa
 3. **Read-only tools** — `faa_lookup_registration`, `faa_get_aircraft_type` (the two exact-key
    lookups) first; then `faa_search_registrations`, `faa_search_aircraft_types` (FTS5), and
    `faa_search_engine_types` (normalized engine reference + active counts); then
-   `faa_get_registration_status` (multi-file resolution + recent filings) and `faa_search_cancellations` (indexed
+   `faa_get_registration_status` (file status, recent filings, Part 135 and optional NTSB events) and `faa_search_cancellations` (indexed
    DEREG search sharing its row projection).
 4. **Resource** — `faa://registration/{nNumber}` (shares the registry service and record schema).
 5. **Tests** — `createMockContext`; cover N-number normalization (with/without N, lowercase),
@@ -548,6 +547,19 @@ may already have been acted on; `[]` does not mean clear title; `S/A` or `CSC` d
 lien remains outstanding; `REL` does not name which lien it released). An N-number can have
 belonged to different airframes: history is associated with the number, not presumed to describe
 one aircraft.
+
+The weekly list joins by mark across all four states. Keep the listed serial and any qualifier
+with each certificate because FAA files may use different serial formats. A missing match
+cannot settle charter eligibility. Refer the caller to the local Flight Standards District Office.
+
+NTSB filters by normalized mark. In a multi-aircraft case, take damage from the matching
+aircraft and link a probable cause by aircraft number. Case-level injury severity may include
+other aircraft. Use an unambiguous serial match to distinguish the current MASTER aircraft
+from one in DEREG. Missing, placeholder, unmatched and ambiguous serials leave the
+association unknown. A later cancellation can concern a different aircraft. Query earlier
+marks separately. Under redaction, return NTSB make and model only with a matched FAA
+assignment whose make and model are visible and an explicit `aircraftAmateurBuilt: false`.
+The projection excludes owner, operator, crew and all narrative fields except probable cause.
 
 ---
 

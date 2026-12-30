@@ -2,12 +2,11 @@
  * @fileoverview Build a minimal ZIP archive buffer in-memory for tests — local
  * file headers + central directory + EOCD, DEFLATE or STORED per entry. Matches
  * exactly the narrow shape the production reader (`openZipArchive`) supports: no
- * ZIP64, no encryption, no data descriptors, no spanning. CRCs are written as
- * zero because the reader inflates without verifying them.
+ * ZIP64, no encryption, no data descriptors, no spanning.
  * @module tests/fixtures/make-zip
  */
 
-import { deflateRawSync } from 'node:zlib';
+import { crc32, deflateRawSync } from 'node:zlib';
 
 /** One entry to pack. `data` is the uncompressed content. */
 export interface ZipInput {
@@ -39,7 +38,8 @@ export function makeZip(entries: ZipInput[]): Buffer {
     local.writeUInt32LE(LOCAL_SIGNATURE, 0);
     local.writeUInt16LE(20, 4); // version needed
     local.writeUInt16LE(compressionMethod, 8);
-    local.writeUInt32LE(0, 14); // CRC — unverified by the reader
+    const crc = crc32(entry.data);
+    local.writeUInt32LE(crc, 14);
     local.writeUInt32LE(body.length, 18);
     local.writeUInt32LE(entry.data.length, 22);
     local.writeUInt16LE(nameBuf.length, 26);
@@ -51,7 +51,7 @@ export function makeZip(entries: ZipInput[]): Buffer {
     cd.writeUInt16LE(20, 6); // version needed
     cd.writeUInt16LE(compressionMethod, 10);
     cd.writeUInt16LE(entry.dosDate ?? 0, 14);
-    cd.writeUInt32LE(0, 16); // CRC
+    cd.writeUInt32LE(crc, 16);
     cd.writeUInt32LE(body.length, 20);
     cd.writeUInt32LE(entry.data.length, 24);
     cd.writeUInt16LE(nameBuf.length, 28);

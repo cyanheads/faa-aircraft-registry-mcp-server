@@ -9,6 +9,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import type { Mirror, SqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
+import { lookupAviationCases } from '@/services/ntsb/ntsb-service.js';
 import {
   decodeAircraftCategory,
   decodeAirworthinessClass,
@@ -36,6 +37,7 @@ import {
   isValidNNumber,
   normalizeNNumber,
 } from './normalize.js';
+import { readPart135Listings } from './part135-listings.js';
 import { createRegistryMirror } from './registry-mirror.js';
 import {
   CANCELLATION_SOURCE,
@@ -95,6 +97,7 @@ import {
 export interface RegistryServiceOptions {
   databaseUrl: string;
   mirrorPath: string;
+  ntsbApiKey?: string | undefined;
   redactOwnerPii: boolean;
 }
 
@@ -139,12 +142,17 @@ function numZeroAsBlank(row: Row, key: string): number | undefined {
 const MANUFACTURER_MODEL_PREFIX = /^[0-9A-Z]{5}$/;
 
 export class RegistryService {
+  readonly #ntsbApiKey: string | undefined;
   private readonly mirror: Mirror;
   private readonly redactOwnerPii: boolean;
 
   constructor(options: RegistryServiceOptions) {
     this.redactOwnerPii = options.redactOwnerPii;
-    this.mirror = createRegistryMirror(options);
+    this.#ntsbApiKey = options.ntsbApiKey;
+    this.mirror = createRegistryMirror({
+      mirrorPath: options.mirrorPath,
+      databaseUrl: options.databaseUrl,
+    });
   }
 
   /** Whether owner-name search is permitted (false when PII is redacted). */
@@ -380,17 +388,48 @@ export class RegistryService {
    * Returns a discriminated `recordType`; an unmatched number is a valid
    * `'unknown'` answer. Cancellation history follows the number across assignments.
    */
-  getRegistrationStatus(
+  async getRegistrationStatus(
     nNumberInput: string,
     ctx: Context,
     onSnapshot?: SnapshotObserver,
+    includeAccidents = false,
   ): Promise<RegistrationStatusResult> {
-    return this.read((handle) => {
+    const { status, active } = await this.read((handle) => {
       const nNumber = normalizeNNumber(nNumberInput);
       if (!isValidNNumber(nNumber)) this.failInvalidNNumber(nNumberInput);
       ctx.log.debug('Resolving registration status', { nNumber });
-      return this.readRegistrationStatus(handle, nNumber);
+      const status = this.readRegistrationStatus(handle, nNumber);
+      if (!includeAccidents || !this.#ntsbApiKey || status.recordType !== 'active')
+        return { status };
+      const row = handle
+        .prepare<Row>(
+          `SELECT r.serial_number, ${visibleManufacturer('r.make', this.redactOwnerPii)} AS visible_make,
+                ${visibleModel('r.model', this.redactOwnerPii)} AS visible_model
+         FROM ${REGISTRATION_TABLE} AS r ${REGISTRATION_REFERENCE_JOIN} WHERE r.n_number = ?`,
+        )
+        .get(nNumber);
+      const active =
+        row &&
+        compact<CancellationRecord>({
+          serialNumber: str(row, 'serial_number'),
+          make: str(row, 'visible_make'),
+          model: str(row, 'visible_model'),
+        });
+      return { status, active };
     }, onSnapshot);
+    if (!includeAccidents) return status;
+    // The read transaction is closed before waiting on NTSB.
+    const cases = await lookupAviationCases(
+      {
+        active,
+        cancellations: status.cancellations,
+        nNumber: status.nNumber,
+        redact: this.redactOwnerPii,
+      },
+      this.#ntsbApiKey,
+      ctx,
+    );
+    return { ...status, ...cases };
   }
 
   /**
@@ -468,6 +507,7 @@ export class RegistryService {
     const cancellations = history.map((row) => this.toCancellationRecord(row));
     const recentDocuments = this.readRecentDocuments(handle, nNumber);
     const current = {
+      ...readPart135Listings(handle, nNumber, this.redactOwnerPii),
       nNumber,
       nNumberDisplay: displayNNumber(nNumber),
       cancellations: cancellations.length > 0 ? cancellations : undefined,
@@ -528,10 +568,8 @@ export class RegistryService {
     }
 
     return compact<Extract<RegistrationStatusResult, { recordType: 'unknown' }>>({
+      ...current,
       recordType: 'unknown',
-      nNumber,
-      nNumberDisplay: current.nNumberDisplay,
-      recentDocuments,
     });
   }
 

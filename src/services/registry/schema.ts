@@ -33,6 +33,9 @@ export const REGISTRY_CLASSIFICATION_TABLE = 'registry_classification';
 export const DOC_INDEX_TABLE = 'doc_index';
 /** Generation marker proving doc_index was loaded for the served registry generation. */
 export const REGISTRY_DOC_INDEX_TABLE = 'registry_doc_index';
+/** Weekly FAA operator listings and the generation that loaded them. */
+export const PART135_TABLE = 'part135_listing';
+export const REGISTRY_PART135_TABLE = 'registry_part135';
 
 /**
  * Column scopes for user-supplied search terms. Every free-text filter is
@@ -60,7 +63,7 @@ export function registrationStoreSpec(path: string): SqliteMirrorStoreSpec {
     path,
     table: REGISTRATION_TABLE,
     primaryKey: 'n_number',
-    version: 7,
+    version: 8,
     columns: {
       n_number: 'TEXT',
       serial_number: 'TEXT',
@@ -119,6 +122,7 @@ export function registrationStoreSpec(path: string): SqliteMirrorStoreSpec {
       { version: 5, up: addCancellationSearchIndexes },
       { version: 6, up: addCancellationCertificateColumns },
       { version: 7, up: addDocIndexAndLookupIndexes },
+      { version: 8, up: addPart135Listings },
     ],
   };
 }
@@ -373,5 +377,27 @@ function addDocIndexAndLookupIndexes(handle: SqliteHandle): void {
       ON ${RESERVED_TABLE} (n_number_for_change);
     CREATE INDEX IF NOT EXISTS idx_registration_kit_mfr_nocase
       ON ${REGISTRATION_TABLE} (kit_mfr COLLATE NOCASE);
+  `);
+}
+
+/** Leave the marker empty until a refresh loads the complete workbook. */
+function addPart135Listings(handle: SqliteHandle): void {
+  handle.exec(`
+    CREATE TABLE IF NOT EXISTS ${PART135_TABLE} (
+      n_number TEXT NOT NULL,
+      certificate TEXT NOT NULL,
+      cfr_part TEXT NOT NULL,
+      district_office TEXT,
+      holder_name TEXT,
+      listed_model TEXT,
+      listed_serial TEXT,
+      qualifier TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_part135_n_number ON ${PART135_TABLE} (n_number);
+    CREATE TABLE IF NOT EXISTS ${REGISTRY_PART135_TABLE} (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      generation INTEGER NOT NULL,
+      list_as_of TEXT
+    );
   `);
 }

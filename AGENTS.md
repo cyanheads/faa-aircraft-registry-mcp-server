@@ -2,9 +2,9 @@
 
 **Server:** faa-aircraft-registry-mcp-server
 **Version:** 0.4.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0 (protocol revisions 2026-07-28 and 2025-*)
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0 (protocol revisions 2026-07-28 and 2025-*)
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -13,9 +13,9 @@
 
 ## What This Server Is
 
-An offline lookup server for the US civil aircraft registry. It indexes the FAA's public-domain [Releasable Aircraft Database](https://registry.faa.gov/database/ReleasableAircraft.zip) into an embedded SQLite + FTS5 mirror (built via the framework `MirrorService`), pre-joining `MASTER` → `ACFTREF` → `ENGINE` and decoding coded fields at query time. Keyless, no runtime network — every query hits the local index.
+An offline lookup server for the US civil aircraft registry. It indexes the FAA's public-domain [Releasable Aircraft Database](https://registry.faa.gov/database/ReleasableAircraft.zip) into an embedded SQLite + FTS5 mirror (built via the framework `MirrorService`), pre-joining `MASTER` → `ACFTREF` → `ENGINE` and decoding coded fields at query time. FAA queries stay offline. The weekly Part 135 workbook is indexed during the default rebuild. Only `faa_get_registration_status` with `includeAccidents: true` and a configured `NTSB_API_KEY` sends a mark to NTSB.
 
-**Server-as-source.** The mirror is the source of truth at runtime; there is no upstream API to retry. The index is built out-of-band by `mirror:init` (never on startup) and refreshed daily; a cold (never-initialized) index is a hard `ServiceUnavailable`, not a silent empty result. See the `api-mirror` skill for the MirrorService model.
+**Server-as-source.** The mirror is authoritative for all FAA data. Resolve the mark and its serial evidence inside one snapshot, then release the transaction before requesting NTSB data. An unavailable NTSB lookup preserves the FAA result and adds a notice. The index is built out-of-band by `mirror:init` (never on startup) and refreshed daily; a cold (never-initialized) index is a hard `ServiceUnavailable`, not a silent empty result. See the `api-mirror` skill for the MirrorService model.
 
 **Owner-PII redaction is a first-class, fail-safe feature.** `FAA_REDACT_OWNER_PII` defaults to redacted; unset/empty/malformed resolves to redacted. Owner name/address are dropped from output AND owner-name search is disabled. Ingest classifies builder-certification 1/2 manufacturer names and models against registrant identities, then writes the classification record (`CLASSIFICATION_RULE` and the lease generation); `registry-search` excludes hidden manufacturers and models from matching, counts, and ordering, and `registry-service` withholds them and repeated kit-manufacturer and kit-model aliases from output. Builder-certification 1/2 names and models fail closed unless `registry_classification` names `CLASSIFICATION_RULE` and the served generation; bump the rule with any classification change. `faa_search_cancellations` shares the status history's row projection (`cancellationColumns`), so every gate applies to both, and no DEREG owner or address column is selected or matched. Preserve both the matching and output gates.
 
@@ -37,7 +37,7 @@ An offline lookup server for the US civil aircraft registry. It indexes the FAA'
 
 ## Patterns
 
-All seven tools are read-only, `openWorldHint: false` (no live network), and declare typed error contracts. Definitions live in `src/mcp-server/tools/definitions/`; the shared registration record schema + `format()` live in `_schemas.ts` (reused by the lookup tool and the resource), beside the cancellation row shared by the status and cancellation-search tools.
+All seven tools are read-only and declare typed error contracts. Only `faa_get_registration_status` advertises `openWorldHint: true` for its optional live lookup. Definitions live in `src/mcp-server/tools/definitions/`; the shared registration record schema + `format()` live in `_schemas.ts` (reused by the lookup tool and the resource), beside the cancellation row shared by the status and cancellation-search tools.
 
 ### Tool
 
@@ -136,6 +136,7 @@ const ServerConfigSchema = z.object({
     .preprocess(redactToSafeDefault, z.stringbool())
     .describe('Fail-safe owner-PII redaction. Redacted unless explicitly set to a falsy value.'),
   clampLimits: z.stringbool().default(true),
+  ntsbApiKey: z.string().trim().optional(),
   mirrorPath: z.string().min(1).default('.mirror/faa-registry.db')
     .describe('Filesystem path to the SQLite registry index.'),
   databaseUrl: z.string().url().default('https://registry.faa.gov/database/ReleasableAircraft.zip')
@@ -147,6 +148,7 @@ export function getServerConfig() {
   _config ??= parseEnvConfig(ServerConfigSchema, {
     redactOwnerPii: 'FAA_REDACT_OWNER_PII',
     clampLimits: 'FAA_CLAMP_LIMITS',
+    ntsbApiKey: 'NTSB_API_KEY',
     mirrorPath: 'FAA_MIRROR_PATH',
     databaseUrl: 'FAA_DATABASE_URL',
   });
@@ -168,7 +170,7 @@ await createApp({
   title: 'faa-aircraft-registry-mcp-server',  // display identity = the hyphenated repo name
   tools: allToolDefinitions,
   resources: allResourceDefinitions,
-  instructions: 'Offline, keyless lookup of the US civil aircraft registry … The index must be built once via the mirror:init script before queries succeed.',
+  instructions: 'Offline FAA registry with optional live NTSB events … The index must be built once via the mirror:init script before queries succeed.',
   sessionMode: 'stateless',
   async setup(core) {
     const serverConfig = getServerConfig();     // first config read — a bad value fails behind the startup banner
@@ -179,11 +181,11 @@ await createApp({
 });
 ```
 
-`name` and `title` are both the hyphenated machine name on every surface — never a Title Case display name; `description` is NOT passed here (it derives from `package.json`, the canonical source). `instructions` is session-level orientation sent on every `initialize` — here it notes the offline/keyless nature, the redaction default, and the `mirror:init` precondition. Daily refresh is scheduled only under HTTP transport (a long-lived process owns the cron); stdio operators run `mirror:refresh` out-of-band.
+`name` and `title` are both the hyphenated machine name on every surface — never a Title Case display name; `description` is NOT passed here (it derives from `package.json`, the canonical source). `instructions` is session-level orientation sent on every `initialize` — here it notes the offline default, the NTSB opt-in, the redaction default, and the `mirror:init` precondition. Daily refresh is scheduled only under HTTP transport (a long-lived process owns the cron); stdio operators run `mirror:refresh` out-of-band.
 
 ### Session posture and shutdown
 
-`sessionMode: 'stateless'` declares the HTTP session posture in `src/` rather than leaving it to a deployment's `MCP_SESSION_MODE`, which still wins whenever it carries a meaningful value (an empty string and an unsubstituted `${…}` placeholder read as unset and fall through to the option). Stateless is correct here: every tool is a single-shot read over the local index, with no `ctx.requestInput` and no `ctx.state`. Adding `require: 'stateful'` would only be right for a server whose tools ask the caller for input mid-handler — do not add it here. `.env.example`, the `Dockerfile`, and the README env table all carry `stateless` and must stay in step with this declaration.
+`sessionMode: 'stateless'` declares the HTTP session posture in `src/` rather than leaving it to a deployment's `MCP_SESSION_MODE`, which still wins whenever it carries a meaningful value (an empty string and an unsubstituted `${…}` placeholder read as unset and fall through to the option). Stateless is correct here: every tool is a single-shot read, with no `ctx.requestInput` and no `ctx.state`. Adding `require: 'stateful'` would only be right for a server whose tools ask the caller for input mid-handler — do not add it here. `.env.example`, the `Dockerfile`, and the README env table all carry `stateless` and must stay in step with this declaration.
 
 `teardown` is the `setup()` counterpart and lives in `src/lifecycle.ts` as `teardownServer`. It removes the refresh cron and then closes the mirror handle — in that order, because the cron's tick runs `runSync` against that same handle and the framework's own `schedulerService.destroyAll()` does not run until after the hook returns. Anything `setup()` allocates later belongs there too; the hook runs after the transport stops and before the logger closes, on every shutdown path.
 
@@ -199,7 +201,7 @@ Handlers receive a unified `ctx` object. Key properties:
 | `ctx.fail` | Throw a typed contract error by `reason`; the framework fills the entry's declared `recovery` hint on the wire. Used by every tool/resource. |
 | `ctx.enrich` | Success-path response enrichment — `.truncated({ shown, cap })`, `.notice(msg)`, and `.total(count)`. Reaches both `structuredContent` and `content[]`. |
 | `ctx.content` | Non-text content blocks appended to `content[]`; unused by this text/JSON-only server. |
-| `ctx.signal` | `AbortSignal` for cancellation — threaded into the mirror sync run. |
+| `ctx.signal` | `AbortSignal` for cancellation — threaded into mirror sync and optional NTSB lookup. |
 | `ctx.requestId` | Request ID — the one every log record of the call carries and its error envelope returns as `data.requestId`. |
 
 This server is read-only over the local mirror and explicitly stateless: no `ctx.state` (the index is the store, accessed via `registry-service`), no `ctx.requestInput`/`ctx.inputs` call sites, and no task surfaces.
@@ -261,8 +263,11 @@ src/
   index.ts                              # createApp() entry; identity, sessionMode, setup/teardown wiring
   lifecycle.ts                          # daily refresh cron (HTTP) + teardown: remove job, close mirror handle
   config/
-    server-config.ts                    # redaction, limit clamping, mirror path and source URL (Zod schema)
+    server-config.ts                    # redaction, limit clamping, mirror path, source URL and optional NTSB credential
   services/
+    ntsb/
+      aviation-cases.ts                 # aircraft and narrative selection, serial matching and redaction
+      ntsb-service.ts                   # optional live lookup after the FAA snapshot closes
     registry/
       registry-service.ts               # lookup/status queries and domain mapping with output redaction
       registry-search.ts                # SQL/FTS search, grouped counts, cancellation search, exact serial/status/kit filters, visibility gates
@@ -271,6 +276,9 @@ src/
       registry-snapshot.ts              # transactional readiness, source date and query snapshot
       builder-classification.ts         # registrant evidence for builder and model redaction
       ingest.ts                         # sync ingester: download ZIP → parse MASTER (single or MASTER-1..9) + ACFTREF/ENGINE/DEREG/RESERVED + optional DOCINDEX → pre-join
+      part135-workbook.ts               # optional weekly charter workbook during the default rebuild
+      operator-worksheet.ts             # strict worksheet XML and shared-string validation
+      part135-listings.ts               # generation check and redacted listings for one mark
       zip.ts  csv.ts                     # ZIP extraction + comma-delimited parsing
       decode.ts                         # static decode maps (status, type, region, category, …) applied at query time
       normalize.ts                      # N-number normalizer (strip leading N or N-, uppercase)
@@ -281,7 +289,7 @@ src/
     tools/definitions/
       _schemas.ts                       # shared registration-record schema + format() (lookup tool + resource); cancellation row (status + cancellation search)
       lookup-registration.tool.ts       # the 80% tool
-      get-registration-status.tool.ts   # cross-file status resolver (active/deregistered/reserved/unknown) + pending change + recent filings
+      get-registration-status.tool.ts   # FAA file state, pending change, cancellations, recent filings, Part 135 listings and opt-in NTSB events
       search-registrations.tool.ts      # FTS5/indexed search and grouped counts over the active registry file (MASTER)
       search-cancellations.tool.ts      # indexed search and grouped counts over DEREG cancellation rows
       search-aircraft-types.tool.ts     # FTS5 search of the aircraft reference table
@@ -327,7 +335,7 @@ Available skills:
 | `add-resource` | Scaffold a new resource definition |
 | `add-prompt` | Scaffold a new prompt definition |
 | `add-service` | Scaffold a new service integration |
-| `add-skill` | Author and verify a published skill in root `skills/` |
+| `add-skill` | Author a skill the server publishes in root `skills/` for the agents that use it — when one earns its place, structure, validation, delivery |
 | `add-test` | Scaffold test file for a tool, resource, or service |
 | `field-test` | Exercise tools/resources/prompts with real inputs, verify behavior, report issues |
 | `tool-defs-analysis` | Read-only audit of MCP definition language across the surface — voice, leaks, defaults, recovery hints, output descriptions |
@@ -374,7 +382,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -456,7 +464,7 @@ import { getRegistryService } from '@/services/registry/registry-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging; data access goes through `registry-service` (the mirror), never persistence directly
 - [ ] Owner-PII redaction holds across output, matching, counts and ordering; owner-name search stays disabled when redacted

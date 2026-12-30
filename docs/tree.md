@@ -1,6 +1,6 @@
 # faa-aircraft-registry-mcp-server - Directory Structure
 
-Generated on: 2026-12-25 15:45:16
+Generated on: 2026-12-30 07:13:10
 
 ```text
 faa-aircraft-registry-mcp-server/
@@ -135,7 +135,6 @@ faa-aircraft-registry-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -172,6 +171,9 @@ faa-aircraft-registry-mcp-server/
 │   │   │       └── search-registrations.tool.ts
 │   │   └── _mirror-errors.ts
 │   ├── services/
+│   │   ├── ntsb/
+│   │   │   ├── aviation-cases.ts
+│   │   │   └── ntsb-service.ts
 │   │   └── registry/
 │   │       ├── builder-classification.ts
 │   │       ├── csv.ts
@@ -180,6 +182,9 @@ faa-aircraft-registry-mcp-server/
 │   │       ├── ingest.ts
 │   │       ├── mode-s.ts
 │   │       ├── normalize.ts
+│   │       ├── operator-worksheet.ts
+│   │       ├── part135-listings.ts
+│   │       ├── part135-workbook.ts
 │   │       ├── registry-mirror.ts
 │   │       ├── registry-search.ts
 │   │       ├── registry-service.ts
@@ -201,6 +206,8 @@ faa-aircraft-registry-mcp-server/
 │   │   └── sqlite-plan.ts
 │   ├── integration/
 │   │   ├── builder-classification.int.test.ts
+│   │   ├── ntsb.int.test.ts
+│   │   ├── part135.int.test.ts
 │   │   ├── startup.int.test.ts
 │   │   └── tool-contracts.int.test.ts
 │   ├── package/
@@ -218,6 +225,7 @@ faa-aircraft-registry-mcp-server/
 │   │   ├── ingest.test.ts
 │   │   ├── mode-s.test.ts
 │   │   ├── normalize.test.ts
+│   │   ├── ntsb.test.ts
 │   │   ├── registry-query.test.ts
 │   │   ├── registry-service.test.ts
 │   │   ├── schema.test.ts

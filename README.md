@@ -1,13 +1,13 @@
 <div align="center">
 <h1>@cyanheads/faa-aircraft-registry-mcp-server</h1>
-  <p><b>Decode N-numbers to aircraft, engine, status, and owner; search and group US civil aircraft registrations and cancellations; search aircraft and engine types; resolve status and recent filings — offline via MCP. STDIO or Streamable HTTP.</b>
+  <p><b>Search and group FAA registrations and cancellations offline. Decode N-numbers to aircraft, engines and owners. Check status, recent filings and Part 135 listings, with optional live NTSB accident and incident lookup. STDIO or Streamable HTTP.</b>
   <div>7 Tools • 1 Registration Resource • 1 Skill</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/faa-aircraft-registry-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/%40cyanheads%2Ffaa-aircraft-registry-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/faa-aircraft-registry-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.4.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/faa-aircraft-registry-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/%40cyanheads%2Ffaa-aircraft-registry-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/faa-aircraft-registry-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -36,7 +36,7 @@ The US civil aircraft registry, searchable offline from the FAA's Releasable Air
 | Tool | Description |
 |:---|:---|
 | `faa_lookup_registration` | Decode one N-number from the active registry file (`MASTER`) to aircraft, engine ratings, approved operations, registration dates, pending N-number change, Mode S code, registrant state, and registered owner when redaction is off. |
-| `faa_get_registration_status` | Resolve which FAA file holds an N-number in active (`MASTER`) → reserved → deregistered order, with pending N-number change, cancellation history, and recently filed ownership/lien documents. |
+| `faa_get_registration_status` | Resolve an N-number in active (`MASTER`) → reserved → deregistered order. Check pending N-number changes, cancellations, recent ownership/lien filings, Part 135 listings and, on request, NTSB accidents and incidents. |
 | `faa_search_registrations` | Search or group (`groupBy`) records in the active registry file (`MASTER`) by serial number, owner name, make/model, kit manufacturer, exact manufacturer/model or engine code, state, aircraft type, airworthiness class, status, manufacture-year range, or Mode S code. |
 | `faa_search_cancellations` | Search or group (`groupBy`) cancellation (deregistration) records by serial number, manufacturer/model code, export country, or cancel-date range. |
 | `faa_search_aircraft_types` | Search the aircraft reference table by manufacturer/model name, type, or category to discover 6–7-character manufacturer-model codes. |
@@ -79,6 +79,10 @@ The [FAA registry guide](skills/faa-aircraft-registry-guide/SKILL.md) covers mod
 - Includes available `cancellations` newest first, with aircraft identity, export country, certificate issue date, airworthiness date, and airworthiness class when recorded. An N-number can be reassigned, so its history can span different airframes
 - A cancellation row's status is the status recorded on that row, not the current registration state or a cancellation cause; no owner data is returned
 - Includes optional `recentDocuments` (newest first, across all four `recordType`s) from optional `DOCINDEX.txt` Type 1 (aircraft) filings (`PARTY` is never stored or returned): returns `[]` when indexed with no filings for the mark, and is omitted before refresh or when the archive lacked `DOCINDEX.txt`. Covers only the FAA's rolling ~1-month window — not a complete title history: a filing may already have been acted on, `[]` does not mean clear title, `S/A` or `CSC` does not prove a lien remains outstanding, and `REL` does not name which lien it released
+- `part135Listings` lists certificates for this mark in the [FAA’s weekly Part 135 workbook](https://www.faa.gov/about/officeorg/headquartersoffices/avs/faa-certificated-aircraft-operators-legal-part-135-holders). Compare `listedSerialNumber` with the registration before attributing a listing to an aircraft. A mark may appear on multiple certificates. Default redaction withholds certificate holder names. `part135ListAsOf` comes from the workbook’s Last-Modified header when available. A missing list means the source was unavailable for this snapshot. An empty list means no match. Contact the local Flight Standards District Office to verify charter status in either case.
+- On a server with `NTSB_API_KEY` configured, `{"nNumber":"N416PA","includeAccidents":true}` sends the normalized N-number to NTSB and returns `accidents` for that mark, including incidents. Check `airframe` on each event. A usable serial matching only the active record gives `current`, a unique match only in cancellation history gives `earlier`, and ambiguous or missing matches give `unknown`. The event date alone cannot establish identity.
+- `highestInjury` covers the case. Damage and probable cause are specific to the matched aircraft. Under default redaction, NTSB make and model require a matching, visible FAA identity and an explicit non-amateur-built designation from NTSB.
+- `accidents: []` means NTSB lists no events under that mark. Damage may go unreported, and earlier marks require separate searches. If access is unavailable or the lookup fails, the FAA result includes a notice and omits `accidents`. Omitting `includeAccidents` or setting it to `false` keeps the call offline.
 - Error: `invalid_n_number`
 
 ---
@@ -157,7 +161,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 FAA registry-specific:
 
-- Offline and keyless at runtime: queries hit a local SQLite + FTS5 index with no API key or rate limit
+- FAA lookups run offline against a local SQLite + FTS5 index. Only the optional NTSB event lookup requires a key and a live request.
 - Daily index refresh under HTTP transport, aligned to the FAA's nightly re-release
 - Pre-joined records: one call returns decoded aircraft, engine, and status
 - Owner name and address are redacted by default, and owner-name search is disabled until `FAA_REDACT_OWNER_PII=false`
@@ -281,19 +285,19 @@ FAA_MIRROR_PATH=/path/to/faa-registry.db node dist/cli/faa-mirror-refresh.js
 
 - **Keep the path stable.** Point `FAA_MIRROR_PATH` (and the same env var in your MCP client config) at a persistent location so the built index is reused across runs. Default: `.mirror/faa-registry.db`.
 - **Daily refresh.** Under HTTP transport the server schedules a daily `mirror:refresh`. From the first table replacement until successful completion, queries return retryable `ServiceUnavailable` (`mirror_loading`). An interrupted rebuild stays unavailable until a refresh succeeds. A download or archive-manifest failure before replacement preserves the complete index. Under stdio, run `mirror:refresh` out-of-band (e.g. a cron job).
-- **Existing indexes.** Run `mirror:refresh` after upgrading to populate manufacturer and model classification, source date, `MASTER` `TYPE ENGINE`/`TYPE AIRCRAFT` overrides, `DOCINDEX.txt` recent filings (`recentDocuments`), and cancellation certificate fields. An index upgraded from an earlier release withholds builder-certification 1/2 manufacturer names and models under redaction until the first `mirror:refresh` of this release completes; type-certificated names stay public, and exact-code and serial searches still find the records. An index that an older release refreshes is in the same state until this release refreshes it again. Use matching server and CLI versions when refreshing the same database. The cancellation search, `status_code`, `reserved.n_number_for_change`, and `registration.kit_mfr` indexes build on the first open after upgrading, without a refresh.
+- **Existing indexes.** Run `mirror:refresh` after upgrading to populate manufacturer and model classification, source date, `MASTER` `TYPE ENGINE`/`TYPE AIRCRAFT` overrides, `DOCINDEX.txt` recent filings (`recentDocuments`), Part 135 listings, and cancellation certificate fields. An index upgraded from an earlier release withholds builder-certification 1/2 manufacturer names and models under redaction until the first `mirror:refresh` of this release completes; type-certificated names stay public, and exact-code and serial searches still find the records. An index that an older release refreshes is in the same state until this release refreshes it again. Use matching server and CLI versions when refreshing the same database. The cancellation search, `status_code`, `reserved.n_number_for_change`, and `registration.kit_mfr` indexes build on the first open after upgrading, without a refresh.
 - **Interrupting a writer.** After `mirror:init` or `mirror:refresh` exits on Ctrl-C or SIGTERM, you can restart it immediately. If a writer was killed before it could release its lease, wait up to two minutes before retrying. If another writer is active, let it finish.
 - **Integrity checks.** `mirror:verify` checks SQLite and compares the FTS5 index with its registration table. Run it with write access to the index and outside active refreshes so it can take the SQLite write lock.
 - **Docker.** The image ships the mirror CLI and a writable `.mirror` data directory owned by the runtime user. Mount a volume there and run `mirror:init` once (e.g. `docker exec <container> bun run mirror:init`, or a one-shot init job against the shared volume) so the index persists across container restarts.
 - **Until the index exists,** every query fails with a `ServiceUnavailable` error whose recovery hint points to `mirror:init` — there is no live API to fall back to, so the cold state surfaces loudly rather than returning empty results.
 
-The source URL is overridable via `FAA_DATABASE_URL` (for a private or cached mirror); it is read only at ingest time, never per request.
+Set `FAA_DATABASE_URL` to use a private or cached registry ZIP at ingest time. A custom archive URL skips the separate Part 135 workbook download.
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+). Bun uses built-in `bun:sqlite`. Node uses the included `better-sqlite3` dependency, with bundled N-API prebuilts for macOS, Windows, and Linux (glibc/musl), on x64 and arm64.
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+). Bun uses built-in `bun:sqlite`. Node uses the included `better-sqlite3` dependency, with bundled N-API prebuilts for macOS, Windows, and Linux (glibc/musl), on x64 and arm64.
 - Disk space for the built index (a few hundred MB) at `FAA_MIRROR_PATH`.
-- Network access at `mirror:init` / `mirror:refresh` time to download the FAA ZIP. Not needed at query time.
+- Network access during `mirror:init` / `mirror:refresh` for the FAA ZIP and weekly Part 135 workbook. A missing or unreadable workbook leaves registry data available. Only `includeAccidents: true` with a configured key needs network access at query time.
 
 ### Installation
 
@@ -332,6 +336,7 @@ bun run mirror:init
 | `FAA_CLAMP_LIMITS` | Clamp search limits above 1,000 with a notice; `false` restores strict rejection. | `true` |
 | `FAA_MIRROR_PATH` | Path to the SQLite index file; use a persistent location. | `.mirror/faa-registry.db` |
 | `FAA_DATABASE_URL` | Source URL for the FAA database ZIP, read only by `mirror:init` / `mirror:refresh`. | FAA registry ZIP |
+| `NTSB_API_KEY` | Optional [NTSB Aviation API subscription key](https://developer.ntsb.gov/signup). Configure it on the server to allow live accident and incident lookups by N-number. | unset |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_SESSION_MODE` | Session mode: `auto`, `stateful`, or `stateless`. | `stateless` |
 | `MCP_HTTP_PORT` | Port for the HTTP server. | `3010` |
@@ -400,6 +405,7 @@ The Dockerfile defaults to HTTP transport with stateless sessions, ships the `mi
 | `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). |
 | `src/mcp-server/resources` | Resource definitions (`*.resource.ts`). |
 | `src/services/registry` | Registry service — the SQLite + FTS5 mirror, ingester, decode maps, N-number normalizer, and the owner-PII redaction gate. |
+| `src/services/ntsb` | Optional NTSB Aviation API lookup and airframe attribution. |
 | `src/cli/` | Mirror lifecycle CLI — compiled to `dist/cli/` for `mirror:init`, `mirror:refresh`, `mirror:verify`. |
 | `skills/` | Published guide for agents using the FAA tools. |
 | `tests/` | Unit and integration tests mirroring `src/`. |

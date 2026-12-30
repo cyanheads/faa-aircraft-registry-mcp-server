@@ -1,10 +1,10 @@
 ---
 name: faa-aircraft-registry-guide
-description: Use the faa_* tools to resolve aircraft models, engine codes, kit builders, or serial numbers to US civil aircraft registrations, run grouped counts, interpret status, pending N-number changes, recent filings, and cancellation history, or trace an airframe across marks.
+description: Use the faa_* tools to resolve aircraft models, engine codes, kit builders, or serial numbers to US civil aircraft registrations, run grouped counts, interpret status, pending N-number changes, recent filings and cancellation history, trace an airframe across marks, or check Part 135 listings and NTSB events.
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -37,6 +37,12 @@ For fleet or cancellation breakdowns, pass `groupBy` (1–2 distinct dimensions)
 ### Trace a registration mark through reassignment
 
 Call `faa_get_registration_status` and inspect `recordType`, `status`, `pendingNNumberChange`, `cancellations`, and `recentDocuments`. Active records and reservations can coexist with older cancellations; a cancellation's `status` describes that historical row, not the cause of cancellation. For an active mark, call `faa_lookup_registration` and compare `serialNumber` and `manufacturerModelCode` against `cancellations` before attributing prior rows to the same airframe.
+
+### Check charter listings and accident history
+
+Use `faa_get_registration_status` for the mark. Compare each Part 135 `listedSerialNumber` with the serial from `faa_lookup_registration`. Serials can have different prefixes, marks can change hands, and several certificates can list one aircraft. Quote `part135ListAsOf` separately from `dataAsOf`. If the list is missing or empty, refer charter questions to the local Flight Standards District Office.
+
+For accidents or incidents, `includeAccidents: true` sends the normalized mark to NTSB when the operator has enabled access. Separate `current` serial matches from `earlier` and `unknown` events. A cancellation date alone cannot identify the aircraft. A missing `accidents` field means the check did not complete or was never requested. An empty array covers only this mark. Check earlier marks separately and avoid inferring a damage-free history.
 
 ### Trace an airframe across marks
 

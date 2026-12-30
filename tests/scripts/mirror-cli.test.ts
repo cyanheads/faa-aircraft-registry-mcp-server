@@ -10,6 +10,13 @@ import { createServer, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import {
+  brotliCompressSync,
+  deflateRawSync,
+  deflateSync,
+  gzipSync,
+  zstdCompressSync,
+} from 'node:zlib';
 import { openSqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createRegistryMirror } from '@/services/registry/registry-mirror.js';
@@ -118,6 +125,69 @@ describe('standalone mirror writer diagnostics', () => {
       }
     },
   );
+
+  it('reads a cached archive from a data URL', async () => {
+    const url = `data:application/zip;base64,${multiPageArchive.toString('base64')}`;
+    const writer = runWriter('init', join(scratch, 'cached.db'), url);
+    try {
+      const result = await writer.result;
+      expect(result.code).toBe(0);
+      expect(result.output).toContain('5001 records applied');
+      expect(result.output).not.toContain(url);
+    } finally {
+      await writer.close();
+    }
+  });
+
+  it.each([true, false])('checks the gzip trailer (complete=%s)', async (complete) => {
+    const path = join(scratch, `gzip-${complete}.db`);
+    await buildFixtureDb(path);
+    const body = gzipSync(multiPageArchive);
+    const server = await startArchiveServer((response) => {
+      response.writeHead(200, { 'Content-Encoding': 'gzip' });
+      response.end(complete ? body : body.subarray(0, -8));
+    });
+    const writer = runWriter('refresh', path, server.url);
+    try {
+      expect(await writer.result).toMatchObject({ code: complete ? 0 : 1, signal: null });
+      const handle = await openSqliteHandle(path);
+      try {
+        expect(
+          withRegistrySnapshot(handle, () =>
+            handle.prepare('SELECT COUNT(*) AS n FROM registration').get(),
+          ),
+        ).toEqual({ n: complete ? 5001 : 4 });
+      } finally {
+        handle.close();
+      }
+    } finally {
+      await Promise.all([writer.close(), server.close()]);
+    }
+  });
+
+  it.each([
+    ['other', (archive: Buffer) => archive],
+    ['x-gzip', gzipSync],
+    ['gzip, identity', gzipSync],
+    ['br', brotliCompressSync],
+    ['deflate', deflateSync],
+    ['deflate', deflateRawSync],
+    ['zstd', zstdCompressSync],
+  ] as const)('reads a ZIP served with %s (%#)', async (encoding, compress) => {
+    const body = compress(multiPageArchive);
+    const server = await startArchiveServer((response) => {
+      response.writeHead(200, { 'Content-Encoding': encoding });
+      response.end(body);
+    });
+    const writer = runWriter('init', join(scratch, `${compress.name}-${encoding}.db`), server.url);
+    try {
+      const result = await writer.result;
+      expect(result.code).toBe(0);
+      expect(result.output).toContain('5001 records applied');
+    } finally {
+      await Promise.all([writer.close(), server.close()]);
+    }
+  });
 
   it('still reports an unexpected archive download failure', async () => {
     const server = await startArchiveServer((response) => response.writeHead(503).end());

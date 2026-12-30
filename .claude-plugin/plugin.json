@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "faa-aircraft-registry-mcp-server",
   "version": "0.4.0",
-  "description": "Decode N-numbers to aircraft, engine, status, and owner, search and group US civil aircraft registrations and cancellations, and search aircraft and engine types — offline, keyless.",
+  "description": "Search FAA registrations, cancellations, aircraft and engines offline. Check N-number status, filings and Part 135 listings, with optional live NTSB accident and incident lookup.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -19,6 +19,14 @@
       "description": "Clamp search page sizes above 1000 by default. Set to false to reject larger limits.",
       "default": "true",
       "required": false
+    },
+    "ntsb_api_key": {
+      "type": "string",
+      "title": "NTSB API key",
+      "description": "Optional NTSB Aviation API subscription key. Only a status request with includeAccidents enabled sends the N-number to NTSB.",
+      "sensitive": true,
+      "default": "",
+      "required": false
     }
   },
   "mcpServers": {
@@ -27,7 +35,8 @@
       "args": ["-y", "@cyanheads/faa-aircraft-registry-mcp-server"],
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
-        "FAA_CLAMP_LIMITS": "${user_config.faa_clamp_limits}"
+        "FAA_CLAMP_LIMITS": "${user_config.faa_clamp_limits}",
+        "NTSB_API_KEY": "${user_config.ntsb_api_key}"
       }
     }
   }

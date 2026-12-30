@@ -25,7 +25,14 @@
  */
 
 import { setImmediate } from 'node:timers/promises';
-import { conflict } from '@cyanheads/mcp-ts-core/errors';
+import { promisify } from 'node:util';
+import { brotliDecompress, gunzip, inflate, inflateRaw, zstdDecompress } from 'node:zlib';
+import {
+  conflict,
+  JsonRpcErrorCode,
+  McpError,
+  serviceUnavailable,
+} from '@cyanheads/mcp-ts-core/errors';
 import type {
   MirrorRow,
   SqliteHandle,
@@ -33,7 +40,8 @@ import type {
   SyncLease,
   SyncPage,
 } from '@cyanheads/mcp-ts-core/mirror';
-import { logger } from '@cyanheads/mcp-ts-core/utils';
+import { httpStatusToErrorCode, logger, requestContextService } from '@cyanheads/mcp-ts-core/utils';
+import { DEFAULT_DATABASE_URL } from '@/config/server-config.js';
 import {
   type BuilderClassification,
   CLASSIFICATION_RULE,
@@ -43,6 +51,7 @@ import {
 } from './builder-classification.js';
 import { type CsvRow, parseCsv } from './csv.js';
 import { cleanField, normalizeNNumber, parseFaaDate, parseIntField } from './normalize.js';
+import { loadPart135Workbook } from './part135-workbook.js';
 import {
   AIRCRAFT_REF_FTS,
   AIRCRAFT_REF_TABLE,
@@ -51,10 +60,12 @@ import {
   DOC_INDEX_TABLE,
   dropCancellationSearchIndexes,
   ENGINE_REF_TABLE,
+  PART135_TABLE,
   REGISTRATION_TABLE,
   REGISTRY_CLASSIFICATION_TABLE,
   REGISTRY_DOC_INDEX_TABLE,
   REGISTRY_GENERATION_TABLE,
+  REGISTRY_PART135_TABLE,
   RESERVED_TABLE,
 } from './schema.js';
 import { openZipArchive, type ZipArchive } from './zip.js';
@@ -211,6 +222,8 @@ function wipeTables(
       RESERVED_TABLE,
       DOC_INDEX_TABLE,
       REGISTRY_DOC_INDEX_TABLE,
+      PART135_TABLE,
+      REGISTRY_PART135_TABLE,
     ]) {
       handle.exec(`DELETE FROM ${table};`);
     }
@@ -546,22 +559,71 @@ function masterRowToRecord(
  */
 const DOWNLOAD_USER_AGENT = 'faa-aircraft-registry-mcp-server';
 
-/** Download the FAA ZIP into a buffer. */
+/**
+ * The ZIP needs no transport compression. If a source sends it anyway, check
+ * the complete stream on Bun 1.5, whose native decoding accepts a cut trailer.
+ * Node fetch always performs its own decoding.
+ */
+async function archiveBytes(response: Response): Promise<Buffer> {
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (!process.versions.bun) return bytes;
+  const encodings = response.headers
+    .get('content-encoding')
+    ?.toLowerCase()
+    .split(',')
+    .map((value) => value.trim())
+    .filter((value) => value && value !== 'identity');
+  switch (encodings?.join(',')) {
+    case 'gzip':
+    case 'x-gzip':
+      return promisify(gunzip)(bytes);
+    case 'br':
+      return promisify(brotliDecompress)(bytes);
+    case 'zstd':
+      return promisify(zstdDecompress)(bytes);
+    case 'deflate':
+      // Some mirrors omit the zlib wrapper. A zlib header starts with method 8.
+      return promisify(((bytes[0] ?? 0) & 15) === 8 ? inflate : inflateRaw)(bytes);
+    default:
+      // Native fetch passes unfamiliar encodings through to the ZIP reader.
+      return bytes;
+  }
+}
+
+/** Download the FAA ZIP without logging credentials from a custom source URL. */
 async function downloadZip(url: string, signal: AbortSignal): Promise<Buffer> {
-  logger.info(`Downloading FAA registry archive from ${url}`);
-  const response = await fetch(url, {
-    signal,
-    headers: { 'User-Agent': DOWNLOAD_USER_AGENT, Accept: '*/*' },
-  });
-  if (!response.ok) {
-    throw new Error(
-      `FAA registry download failed: HTTP ${response.status} from ${url}. ` +
-        'The FAA endpoint rejects requests without an identifying User-Agent; if this persists ' +
-        'the registry URL or its access policy may have changed (override with FAA_DATABASE_URL).',
+  logger.info(
+    'Downloading FAA registry archive',
+    requestContextService.createRequestContext({ operation: 'downloadFaaArchive' }),
+  );
+  const init = {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(3_600_000)]),
+    headers: { 'User-Agent': DOWNLOAD_USER_AGENT, Accept: '*/*', 'Accept-Encoding': 'identity' },
+    decompress: false,
+  };
+  try {
+    const response = await fetch(url, init);
+    if (!response.ok) {
+      // A diagnostic body can stall for the entire archive download deadline.
+      await response.body?.cancel();
+      throw new McpError(
+        httpStatusToErrorCode(response.status) ?? JsonRpcErrorCode.ServiceUnavailable,
+        `FAA registry download failed: HTTP ${response.status}. Check the source URL and access policy or set FAA_DATABASE_URL to a cached mirror.`,
+        { status: response.status },
+      );
+    }
+    const bytes = await archiveBytes(response);
+    init.signal.throwIfAborted();
+    return bytes;
+  } catch (error) {
+    // The CLI uses the original interruption reason to choose its exit code.
+    init.signal.throwIfAborted();
+    if (error instanceof McpError || (error instanceof Error && error.name === 'AbortError'))
+      throw error;
+    throw serviceUnavailable(
+      'FAA registry download failed. Check FAA_DATABASE_URL and retry the rebuild.',
     );
   }
-  const arrayBuffer = await response.arrayBuffer();
-  return Buffer.from(arrayBuffer);
 }
 
 /**
@@ -601,10 +663,44 @@ export function createFaaIngester(
     const dataAsOf = archive.entryDate(masterParts[0]);
     logger.info(`FAA archive opened: ${archive.entryNames.length} entries (mode: ${mode})`);
 
+    // A custom archive may be a fully offline or historical snapshot.
+    const workbook =
+      sourceUrl === DEFAULT_DATABASE_URL
+        ? await loadPart135Workbook(signal, DOWNLOAD_USER_AGENT)
+        : undefined;
+
     const handle = await getHandle();
     const writeBatch = fencedWriter(handle, lease, signal);
     await checkInterruption(signal);
     await wipeTables(handle, writeBatch, lease, dataAsOf);
+
+    if (workbook) {
+      const insert = handle.prepare(
+        `INSERT INTO ${PART135_TABLE}
+           (n_number, certificate, cfr_part, district_office, holder_name, listed_model, listed_serial, qualifier)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      await ingestBatched(writeBatch, workbook.rows, (row) => {
+        insert.run(
+          row.nNumber,
+          row.certificateDesignator,
+          row.cfrPart,
+          row.districtOffice ?? null,
+          row.holderName ?? null,
+          row.listedModel ?? null,
+          row.listedSerialNumber ?? null,
+          row.qualifier ?? null,
+        );
+      });
+      await writeBatch(() => {
+        handle
+          .prepare(
+            `INSERT INTO ${REGISTRY_PART135_TABLE} (id, generation, list_as_of) VALUES (1, ?, ?)`,
+          )
+          .run(lease.generation, workbook.asOf ?? null);
+      });
+      logger.info(`Ingested ${workbook.rows.length} FAA Part 135 listings`);
+    }
 
     // Each reference/status entry is inflated on demand, consumed, then dropped
     // before the next is read — so at most one decompressed file (plus the small

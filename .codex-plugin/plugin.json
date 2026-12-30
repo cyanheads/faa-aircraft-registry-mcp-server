@@ -1,7 +1,7 @@
 {
   "name": "faa-aircraft-registry-mcp-server",
   "version": "0.4.0",
-  "description": "Decode N-numbers to aircraft, engine, status, and owner, search and group US civil aircraft registrations and cancellations, and search aircraft and engine types — offline, keyless.",
+  "description": "Search FAA registrations, cancellations, aircraft and engines offline. Check N-number status, filings and Part 135 listings, with optional live NTSB accident and incident lookup.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -14,8 +14,8 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "faa-aircraft-registry-mcp-server",
-    "shortDescription": "Decode N-numbers to aircraft, engine, status, and owner, search and group US civil aircraft registrations and cancellations, and search aircraft and engine types — offline, keyless.",
-    "longDescription": "Offline lookup of the US civil aircraft registry from the FAA's public-domain Releasable Aircraft Database, indexed locally as SQLite + FTS5. Decode an N-number to its aircraft, engine, year, status, pending N-number change, and owner; search or group registrations by owner, make/model, kit manufacturer, code, status, state, type, or Mode S code; search or group cancellations by serial, model code, export country, or cancel date; search aircraft and engine reference tables; and resolve active/deregistered/reserved status with recent filings. Keyless with no runtime network. Owner PII is redacted by default.",
+    "shortDescription": "Search FAA registrations, cancellations, aircraft and engines offline. Check N-number status, filings and Part 135 listings, with optional live NTSB accident and incident lookup.",
+    "longDescription": "Decode an N-number to its aircraft, engine, year, status, pending N-number change and registered owner. Search or group registrations by owner, make/model, kit manufacturer, code, status, state, type or Mode S code, and cancellations by serial, model code, export country or cancel date. Search aircraft and engine references and check registration status, recent filings and Part 135 listings. FAA queries use a local SQLite + FTS5 index with owner redaction on by default. A status request can also check NTSB events live when the operator configures a key.",
     "developerName": "cyanheads",
     "category": "government data",
     "capabilities": ["Read"],

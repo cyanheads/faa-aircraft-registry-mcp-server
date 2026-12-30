@@ -33,6 +33,11 @@ const redactToSafeDefault = (v: unknown): unknown => {
 };
 
 const ServerConfigSchema = z.object({
+  ntsbApiKey: z
+    .string()
+    .trim()
+    .optional()
+    .describe('Subscription key for requested NTSB aviation case lookups.'),
   /**
    * When true, drop registrant name/address and co-owner names from all output
    * AND disable owner-name search. Defaults to true (redacted); unset, empty, or
@@ -64,6 +69,7 @@ let _config: ServerConfig | undefined;
 /** Lazily parse and cache the server config from the environment. */
 export function getServerConfig(): ServerConfig {
   _config ??= parseEnvConfig(ServerConfigSchema, {
+    ntsbApiKey: 'NTSB_API_KEY',
     redactOwnerPii: 'FAA_REDACT_OWNER_PII',
     clampLimits: 'FAA_CLAMP_LIMITS',
     mirrorPath: 'FAA_MIRROR_PATH',

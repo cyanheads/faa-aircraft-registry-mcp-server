@@ -394,6 +394,24 @@ describe('generation publication', () => {
     }
   });
 
+  it.each([404, 429, 500])('reports HTTP %i without reading the error body', async (status) => {
+    const mirror = createRegistryMirror({ mirrorPath: tempDbPath(), databaseUrl });
+    const pull = vi.fn((controller: ReadableStreamDefaultController) => controller.close());
+    const cancel = vi.fn();
+    const body = new ReadableStream({ pull, cancel }, { highWaterMark: 0 });
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(body, { status }));
+    try {
+      await expect(mirror.runSync({ mode: 'refresh' })).rejects.toThrow(`HTTP ${status}`);
+      expect(pull).not.toHaveBeenCalled();
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      fetch.mockRestore();
+      await mirror.close();
+    }
+  });
+
   it('rejects an expired writer before it can wipe the takeover generation', async () => {
     const mirrorPath = tempDbPath();
     const stale = createRegistryMirror({ mirrorPath, databaseUrl });

@@ -11,14 +11,16 @@
  * *largest single* file instead, which is what keeps the rebuild inside a bounded
  * memory budget as the dataset grows.
  *
- * Scope is deliberately narrow — the FAA archive is a trusted, single-source ZIP
- * of plain `.txt` files with no encryption, no ZIP64, and no spanning. This is
- * not a general-purpose ZIP library; it covers exactly that shape so the ingester
- * needs neither an npm dependency nor a system `unzip` binary on the slim image.
+ * The registry archive and operator workbook use ordinary ZIP entries without
+ * encryption, ZIP64 or spanning. Workbook parts require an exact path, bounded
+ * decompression, and a matching size and checksum.
  * @module services/registry/zip
  */
 
-import { inflateRawSync } from 'node:zlib';
+import { crc32, inflateRawSync } from 'node:zlib';
+
+/** Invalid ZIP structure or contents. */
+export class InvalidZip extends Error {}
 
 const EOCD_SIGNATURE = 0x06054b50;
 const CENTRAL_FILE_SIGNATURE = 0x02014b50;
@@ -32,6 +34,7 @@ const DEFAULT_INFLATE_CHUNK = 16 * 1024;
 interface CentralEntry {
   compressedSize: number;
   compressionMethod: number;
+  crc: number;
   dosDate: number;
   localHeaderOffset: number;
   name: string;
@@ -55,6 +58,8 @@ export interface ZipArchive {
    * buffer is freed as soon as the caller drops it.
    */
   readEntry(baseName: string): Buffer | undefined;
+  /** Read a unique, exact path with a byte ceiling and CRC verification. */
+  readVerifiedEntry(name: string, maxBytes: number): Buffer | undefined;
 }
 
 /** Decode a DOS date without depending on the process time zone. */
@@ -83,17 +88,17 @@ function findEndOfCentralDirectory(buf: Buffer): { offset: number; count: number
       return { offset, count };
     }
   }
-  throw new Error(
+  throw new InvalidZip(
     'ZIP end-of-central-directory record not found — archive is corrupt or not a ZIP.',
   );
 }
 
 /** Inflate one central-directory entry from its local header. */
-function inflateEntry(buf: Buffer, entry: CentralEntry): Buffer {
+function inflateEntry(buf: Buffer, entry: CentralEntry, maxOutputLength?: number): Buffer {
   // The local header's own name/extra lengths can differ from the central one,
   // so resolve them here to find where the compressed data actually starts.
   if (buf.readUInt32LE(entry.localHeaderOffset) !== LOCAL_FILE_SIGNATURE) {
-    throw new Error(`ZIP local file header for "${entry.name}" has an invalid signature.`);
+    throw new InvalidZip(`ZIP local file header for "${entry.name}" has an invalid signature.`);
   }
   const localNameLength = buf.readUInt16LE(entry.localHeaderOffset + 26);
   const localExtraLength = buf.readUInt16LE(entry.localHeaderOffset + 28);
@@ -108,9 +113,12 @@ function inflateEntry(buf: Buffer, entry: CentralEntry): Buffer {
     // for a big entry, the single biggest RSS spike in the rebuild. Entries that
     // fit the default chunk never double, so leave them on the default path.
     const presize = entry.uncompressedSize > DEFAULT_INFLATE_CHUNK;
-    return inflateRawSync(compressed, presize ? { chunkSize: entry.uncompressedSize } : undefined);
+    return inflateRawSync(compressed, {
+      ...(presize && { chunkSize: entry.uncompressedSize }),
+      ...(maxOutputLength !== undefined && { maxOutputLength }),
+    });
   }
-  throw new Error(
+  throw new InvalidZip(
     `ZIP entry "${entry.name}" uses unsupported compression method ${entry.compressionMethod}.`,
   );
 }
@@ -128,7 +136,7 @@ export function openZipArchive(buf: Buffer): ZipArchive {
 
   for (let i = 0; i < count; i++) {
     if (buf.readUInt32LE(cursor) !== CENTRAL_FILE_SIGNATURE) {
-      throw new Error(`ZIP central-directory entry ${i} has an invalid signature.`);
+      throw new InvalidZip(`ZIP central-directory entry ${i} has an invalid signature.`);
     }
     const compressionMethod = buf.readUInt16LE(cursor + 10);
     const compressedSize = buf.readUInt32LE(cursor + 20);
@@ -142,6 +150,7 @@ export function openZipArchive(buf: Buffer): ZipArchive {
     directory.push({
       name,
       compressionMethod,
+      crc: buf.readUInt32LE(cursor + 16),
       dosDate: buf.readUInt16LE(cursor + 14),
       compressedSize,
       uncompressedSize,
@@ -165,6 +174,23 @@ export function openZipArchive(buf: Buffer): ZipArchive {
     readEntry(baseName) {
       const entry = findEntry(baseName);
       return entry ? inflateEntry(buf, entry) : undefined;
+    },
+    readVerifiedEntry(name, maxBytes) {
+      const matches = directory.filter((entry) => entry.name === name);
+      const entry = matches[0];
+      if (!entry) return;
+      if (
+        matches.length !== 1 ||
+        entry.uncompressedSize > maxBytes ||
+        entry.compressedSize > buf.length
+      ) {
+        throw new InvalidZip('Invalid workbook part.');
+      }
+      const data = inflateEntry(buf, entry, maxBytes);
+      if (data.length !== entry.uncompressedSize || crc32(data) !== entry.crc) {
+        throw new InvalidZip('Workbook part failed its integrity check.');
+      }
+      return data;
     },
   };
 }
