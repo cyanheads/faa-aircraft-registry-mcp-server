@@ -38,6 +38,9 @@ import {
   searchLimitSchema,
 } from './_search-page.js';
 
+const COMMON_STATUS_CODES =
+  'V valid, R pending, M manufacturer, 7 sale reported, 25/26 renewal notices, 2 assigned, not yet registered, 10 pending cancellation, N non-citizen';
+
 const registrationSummarySchema = z
   .object({
     nNumber: z.string().describe('Normalized N-number without the leading "N".'),
@@ -309,7 +312,7 @@ export const searchRegistrationsTool = tool('faa_search_registrations', {
       .string()
       .optional()
       .describe(
-        'FAA registration status code, exact match (1–29 or A, D, E, M, N, R, S, T, V, W, X, Z). Common active-file codes: V valid, R pending, M manufacturer, 7 sale reported, 25/26 renewal notices, 2 unassigned, 10 pending cancellation, N non-citizen. Trimmed and uppercased; blank is unset.',
+        `FAA registration status code, exact match (1–29 or A, D, E, M, N, R, S, T, V, W, X, Z). Common active-file codes include ${COMMON_STATUS_CODES}. Input is trimmed and uppercased. Blank is unset.`,
       ),
     yearManufacturedMin: z
       .number()
@@ -432,8 +435,7 @@ export const searchRegistrationsTool = tool('faa_search_registrations', {
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
       when: 'status is not one of the 41 known FAA status codes (1–29 or A, D, E, M, N, R, S, T, V, W, X, Z).',
-      recovery:
-        'Provide status as one FAA status code from 1–29 or A, D, E, M, N, R, S, T, V, W, X, Z (common active codes: V valid, R pending, M manufacturer, 7 sale reported, 25/26 renewal notices, 2 unassigned, 10 pending cancellation, N non-citizen).',
+      recovery: `Provide status as one FAA status code from 1–29 or A, D, E, M, N, R, S, T, V, W, X, Z. Common active-file codes include ${COMMON_STATUS_CODES}.`,
     },
     {
       reason: 'invalid_year_range',

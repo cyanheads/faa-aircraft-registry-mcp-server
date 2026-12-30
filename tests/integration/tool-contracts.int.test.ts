@@ -1062,7 +1062,7 @@ describe('faa_search_registrations unmatched Mode S code', () => {
   });
 });
 
-describe('faa_search_registrations engine, airworthiness and year filters on the wire', () => {
+describe('faa_search_registrations engine, airworthiness, status and year filters on the wire', () => {
   const newFilters = [
     'engineManufacturerModelCode',
     'airworthinessClass',
@@ -1075,6 +1075,7 @@ describe('faa_search_registrations engine, airworthiness and year filters on the
   it.each([
     [{ engineManufacturerModelCode: 'IO520' }, 'invalid_engine_code', '17026'],
     [{ airworthinessClass: '0' }, 'invalid_airworthiness_class', '4 Experimental'],
+    [{ status: '99' }, 'invalid_status', '2 assigned, not yet registered'],
     [
       { yearManufacturedMin: 2015, yearManufacturedMax: 2008 },
       'invalid_year_range',
@@ -1239,6 +1240,13 @@ describe('faa_search_registrations engine, airworthiness and year filters on the
 });
 
 describe('SDK v2 advertised tool schemas', () => {
+  it('distinguishes an assigned N-number from a completed registration', () => {
+    const schema = z.toJSONSchema(searchRegistrationsTool.input, { io: 'input' });
+    expect(schema.properties?.status).toMatchObject({
+      description: expect.stringContaining('2 assigned, not yet registered'),
+    });
+  });
+
   it('keeps every root input closed and reserves error for the framework envelope', () => {
     for (const definition of allToolDefinitions) {
       const inputSchema = z.toJSONSchema(definition.input);
