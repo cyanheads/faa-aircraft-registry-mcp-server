@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/faa-aircraft-registry-mcp-server",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "mcpName": "io.github.cyanheads/faa-aircraft-registry-mcp-server",
   "description": "Search and group FAA registrations and cancellations offline. Decode N-numbers to aircraft, engines and owners. Check status, recent filings and Part 135 listings, with optional live NTSB accident and incident lookup. STDIO or Streamable HTTP.",
   "type": "module",

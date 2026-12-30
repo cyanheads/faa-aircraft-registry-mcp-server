@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-29
+
+Registration status now includes FAA Part 135 certificate listings and optional live NTSB accidents and incidents by N-number.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-25
 
 Added engine-type search, grouped registration and cancellation counts, recent DOCINDEX filings, status and kit-manufacturer filters, and a 1,000-row page ceiling.
